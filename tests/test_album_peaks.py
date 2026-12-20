@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 
 from rnext.album import peaks, preflight
+from rnext.album.pcm import write_flac24
 from rnext.album.pipeline import Request, process
 from rnext.album.store import State
-from rnext.cloud.colab_worker import write_flac24
 from rnext.dsp.contour import true_peak_dbfs
 
 

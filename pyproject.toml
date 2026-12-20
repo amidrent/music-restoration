@@ -29,7 +29,7 @@ mr = "mr_cli.__main__:main"
 dev = ["pytest>=7.0"]
 
 [tool.setuptools]
-packages = ["rnext", "rnext.cloud", "rnext.dsp", "rnext.ml", "rnext.phone", "rnext.album", "mr_cli"]
+packages = ["rnext", "rnext.cloud", "rnext.dsp", "rnext.ml", "rnext.phone", "rnext.album", "rnext.plugins", "mr_cli"]
 package-dir = {mr_cli = "scripts/mr_cli"}
 
 [tool.pytest.ini_options]

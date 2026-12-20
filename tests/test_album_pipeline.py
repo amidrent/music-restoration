@@ -20,9 +20,9 @@ from scipy.io import wavfile
 from research.corpus_synth import _clean_music_signal
 from rnext.album import abx, preflight, quality
 from rnext.album.critic import OfflineCritic
+from rnext.album.pcm import write_flac24
 from rnext.album.pipeline import Request, process
 from rnext.album.store import Artifact, LeaseBusy, STAGES, State, inventory
-from rnext.cloud.colab_worker import write_flac24
 
 ROOT = Path(__file__).resolve().parents[1]
 RATE = 12000

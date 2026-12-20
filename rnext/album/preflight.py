@@ -8,6 +8,7 @@ import shutil
 import subprocess
 
 from rnext import workspace
+from rnext.plugins.colab import probe as _colab
 
 
 def state_root():
@@ -68,26 +69,13 @@ def _key():
     return "key readable, provider quota untested"
 
 
-def _colab():
-    from rnext.cloud import colab_runner as colab
-    auth = colab.resolve_colab_auth("auto")
-    if auth == "oauth2" and not (Path.home() / ".config/colab-cli/token.json").is_file():
-        raise FileNotFoundError("no Colab token")
-
-    def bounded(cmd, **kw):
-        return subprocess.run(cmd, timeout=25, stdin=subprocess.DEVNULL, **kw)
-
-    free, _ = colab.check_active_sessions(auth=auth, runner=bounded)
-    return "authenticated and idle" if free else "busy or unrecognized sessions, CPU fallback"
-
-
 def _phone():
     from rnext.album.delivery import Phone
     Phone()
     return "one authorized device"
 
 
-def doctor(*, offline=False, drive=True):
+def doctor(*, offline=False, drive=True, enable_colab=False):
     """Report required readiness separately from optional GPU, tracker and handset support."""
     checks = []
 
@@ -111,6 +99,6 @@ def doctor(*, offline=False, drive=True):
     check("peak meters", _meters)
     check("openai-api.env", _key, skipped=offline)
     check("rclone gdrive:", _account, skipped=offline or not drive)
-    check("colab", _colab, required=False, skipped=offline)
+    check("colab", _colab, required=False, skipped=offline or enable_colab is not True)
     check("adb", _phone, required=False, skipped=offline)
     return {"ready": all(c["status"] != "error" for c in checks), "checks": checks}

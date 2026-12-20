@@ -16,8 +16,8 @@ from rnext.album import delivery, masters, metadata, peaks, quality, report, sou
 from rnext.album.blocks import checkpoint_solver
 from rnext.album.critic import MAX_USD_MICRO, NativeCritic, OfflineCritic
 from rnext.album.gpu import recover_interrupted, run_neural
+from rnext.album.pcm import write_flac24
 from rnext.album.store import STAGES, State, exclusive, fingerprint, inventory
-from rnext.cloud.colab_worker import write_flac24
 from rnext.cloud.metrics import sha256_file
 from rnext.dsp.mastering import DEFAULT_ITERATIONS, EXTENDED_ITERATIONS
 

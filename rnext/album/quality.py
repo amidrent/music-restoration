@@ -6,10 +6,9 @@ import subprocess
 import numpy as np
 
 from rnext.album import peaks
-from rnext.album.pcm import decode
 from rnext.album.critic import worst_delta_pair
+from rnext.album.pcm import decode, write_flac24
 from rnext.album.peaks import edge_peak
-from rnext.cloud.colab_worker import write_flac24
 from rnext.dsp.album_profiler import analyze_track, dynamics_metrics, integrated_lufs
 from rnext.dsp.clip_detector import detect_hard_clip_v2
 from rnext.dsp.contour import true_peak_dbfs

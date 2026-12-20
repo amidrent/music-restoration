@@ -1,7 +1,6 @@
 """One optional, time-bounded T4 session per album. No model or VM retries."""
 from __future__ import annotations
 
-import json
 import math
 import os
 from pathlib import Path
@@ -10,28 +9,17 @@ import subprocess
 import time
 
 from rnext.album.store import BudgetExceeded, LeaseBusy, State, canonical, exclusive, fingerprint, sync_dir
-from rnext.cloud import colab_runner as colab
 from rnext.cloud.metrics import sha256_file
+from rnext.plugins.colab import MAX_CU_MICRO, MIN_CU_MICRO, ColabPlugin, TeardownError, recover
 
-MAX_CU_MICRO = 10_000_000
 REQUEST = "one-t4-neural-album"
-
-
-class TeardownError(RuntimeError):
-    """Do not declare CPU recovery complete when a VM may still be running."""
-
-
-def _usage(text):
-    match = re.search(r"Usage rate:\s*([0-9]+(?:[.][0-9]+)?)/hr", text)
-    count = re.search(r"Active assignments:\s*([0-9]+)\b", text)
-    if not match or not count:
-        raise colab.ColabError("unrecognized CU monitor output")
-    return float(match.group(1)), int(count.group(1))
 
 
 class _BoundedRunner:
     """Apply one wall deadline to provisioning, transfer, inference and downloads."""
     def __init__(self, pending, cap, runner):
+        # In the v4 CLI an explicit --colab-cu budget is the opt-in.
+        self.colab = ColabPlugin(enable_colab=cap > 0, cu_cap_micro=cap).runner
         self.pending = pending
         self.cap = cap / 1e6
         self.runner = runner
@@ -41,7 +29,15 @@ class _BoundedRunner:
         self.stopped = False
         self.history = []
 
+    def _usage(self, text):
+        match = re.search(r"Usage rate:\s*([0-9]+(?:[.][0-9]+)?)/hr", text)
+        count = re.search(r"Active assignments:\s*([0-9]+)\b", text)
+        if not match or not count:
+            raise self.colab.ColabError("unrecognized CU monitor output")
+        return float(match.group(1)), int(count.group(1))
+
     def __call__(self, cmd, **kwargs):
+        colab = self.colab
         # The existing album runner generates a private --config before --auth.
         verb = cmd[5] if "--config" in cmd[:2] else cmd[3]
         self.history.append(verb)
@@ -73,7 +69,7 @@ class _BoundedRunner:
             probe = self.runner([*cmd[:5], "usage"], **kwargs, timeout=90, stdin=subprocess.DEVNULL)
             if probe.returncode:
                 raise colab.ColabError("could not check running GPU rate")
-            self.rate, count = _usage(probe.stdout)
+            self.rate, count = self._usage(probe.stdout)
             if count != 1 or self.rate <= 0 or not math.isfinite(self.rate):
                 raise colab.ColabError("unconfirmed T4 assignment or rate")
             # Keep at least 120 s for teardown. Never extend the original deadline.
@@ -83,33 +79,6 @@ class _BoundedRunner:
         if verb == "stop":
             self.stopped = True
         return proc
-
-
-def recover(pending, runner=subprocess.run):
-    """On restart, stop only our own isolated assignment and require server confirmation."""
-    if not pending.exists():
-        return
-    record = json.loads(pending.read_text())
-    config = Path(record["config"])
-    binary = colab.find_colab_bin()
-    if not binary:
-        raise TeardownError(f"colab unavailable, inspect {pending}")
-    auth = record["auth"]
-    cmd = [binary, "--config", str(config), "--auth", auth]
-    try:
-        def bounded(args, **kw):
-            return runner(args, **kw, timeout=120, stdin=subprocess.DEVNULL)
-        def clear():
-            return colab.check_active_sessions(auth=auth, colab_bin=binary, session_config=config,
-                                               runner=bounded)[0]
-        if not clear():
-            bounded([*cmd, "stop", "-s", record["session"]], capture_output=True, text=True)
-            if not clear():
-                raise TeardownError(f"Colab shutdown not confirmed, inspect {pending}")
-    except (OSError, subprocess.SubprocessError, colab.ColabError) as exc:
-        raise TeardownError(f"cannot verify Colab shutdown, inspect {pending}") from exc
-    pending.unlink()
-    sync_dir(pending.parent)
 
 
 def recover_interrupted(*, runner=subprocess.run, lock_root=None):
@@ -131,7 +100,7 @@ def run_neural(state: State, scope: str, source: Path, output: Path, cap: int, *
     """Return a verified optional candidate or an explicit CPU fallback reason."""
     if type(cap) is not int or not 0 <= cap <= MAX_CU_MICRO:
         raise ValueError("CU limit must be in [0, 10]")
-    if cap < 4_000_000:
+    if cap < MIN_CU_MICRO:
         return {"status": "cpu", "reason": "disabled_or_inadequate_teardown_reserve"}
     lock_root = lock_root or Path.home() / ".cache/music-restoration"
     try:
@@ -144,13 +113,14 @@ def run_neural(state: State, scope: str, source: Path, output: Path, cap: int, *
 def _run_locked(state, scope, source, output, cap, runner, lock_root):
     pending = lock_root / "colab-pending.json"
     recover(pending, runner)
+    guard = _BoundedRunner(pending, cap, runner)
+    colab = guard.colab
     try:
         auth = colab.resolve_colab_auth("auto")
     except colab.ColabError:
         return {"status": "cpu", "reason": "colab_auth_unavailable"}
     if auth == "oauth2" and not (Path.home() / ".config/colab-cli/token.json").is_file():
         return {"status": "cpu", "reason": "colab_auth_unavailable"}
-    guard = _BoundedRunner(pending, cap, runner)
     try:
         if not colab.check_active_sessions(auth=auth, runner=guard)[0]:
             return {"status": "cpu", "reason": "colab_busy"}

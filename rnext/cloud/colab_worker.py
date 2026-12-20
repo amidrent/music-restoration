@@ -7,6 +7,7 @@ or local machine paths are needed on Colab.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import shutil
@@ -19,6 +20,10 @@ from urllib.request import urlretrieve
 from zipfile import ZipFile
 
 import numpy as np
+
+# Local compatibility export. The standalone VM script embeds the same function.
+if __package__:
+    from rnext.album.pcm import write_flac24
 
 STEM_TASKS = ('demucs', 'bs_roformer')
 ALBUM_TASKS = (*STEM_TASKS, 'neural_declip', 'audiosr')
@@ -191,7 +196,9 @@ def render_worker_script(*, task, input_filename=None, output_filename=None, ext
     options = validate_task_options(task, extra_options)
     cfg = json.dumps(dict(task=task, tracks=tracks, options=options,
                           pack_parts=pack_parts or [PACK_NAME]), sort_keys=True)
-    program = Path(__file__).read_text(encoding='utf-8') + f'\nrun_worker(json.loads({cfg!r}))\n'
+    # Neither the smoke upload nor the DSP pack includes rnext.album or mutagen.
+    program = (Path(__file__).read_text(encoding='utf-8') + '\n' + inspect.getsource(write_flac24)
+               + f'\nrun_worker(json.loads({cfg!r}))\n')
     if task == 'audiosr':
         return _AUDIOSR_BOOTSTRAP + '\nrun_isolated_audiosr(' + repr(program) + ')\n'
     return program
@@ -211,19 +218,6 @@ def _require_cuda():
     if not torch.cuda.is_available():
         raise RuntimeError('Colab GPU worker requires CUDA (no CPU fallback)')
     return torch, torch.device("cuda")
-
-
-def write_flac24(path, x, sr):
-    """Encode at native rate/channels, rounding once, with no hidden track gain."""
-    x = np.asarray(x, dtype=np.float64)
-    pcm = np.rint(x * 8388608.)
-    if not np.isfinite(pcm).all() or pcm.min() < -8388608 or pcm.max() >= 8388608:
-        raise ValueError('invalid PCM24 delivery levels')
-    packed = (pcm.astype(np.int32) << 8).astype('<i4', copy=False)
-    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 's32le', '-ar', str(sr),
-                    '-ac', str(x.shape[1]), '-i', '-', '-c:a', 'flac', '-sample_fmt', 's32',
-                    '-bits_per_raw_sample', '24', '-f', 'flac', str(path)],
-                   input=packed.tobytes(), check=True)
 
 
 def recombine_stems(mix, stems, transform):

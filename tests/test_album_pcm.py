@@ -9,8 +9,8 @@ import pytest
 
 from rnext import cue, features
 from rnext.album import pcm, pipeline, sources
+from rnext.album.pcm import write_flac24
 from rnext.album.store import State
-from rnext.cloud.colab_worker import write_flac24
 
 
 @pytest.mark.parametrize("bits", [16, 24])

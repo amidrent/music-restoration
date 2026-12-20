@@ -14,7 +14,7 @@ from scipy import signal
 from scipy.io import wavfile
 
 from rnext.album import sources as src, metadata as meta
-from rnext.cloud.colab_worker import write_flac24
+from rnext.album.pcm import write_flac24
 
 FIXTURES = Path(__file__).parent / "fixtures"
 

@@ -1,4 +1,4 @@
-"""Native mono/stereo decoding for the common lossless formats."""
+"""Native mono/stereo lossless decoding and PCM24 FLAC delivery."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +12,19 @@ from mutagen.flac import FLAC
 import numpy as np
 
 from rnext import features
+
+
+def write_flac24(path, x, sr):
+    """Encode at native rate/channels, rounding once, with no hidden track gain."""
+    x = np.asarray(x, dtype=np.float64)
+    pcm = np.rint(x * 8388608.)
+    if not np.isfinite(pcm).all() or pcm.min() < -8388608 or pcm.max() >= 8388608:
+        raise ValueError('invalid PCM24 delivery levels')
+    packed = (pcm.astype(np.int32) << 8).astype('<i4', copy=False)
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 's32le', '-ar', str(sr),
+                    '-ac', str(x.shape[1]), '-i', '-', '-c:a', 'flac', '-sample_fmt', 's32',
+                    '-bits_per_raw_sample', '24', '-f', 'flac', str(path)],
+                   input=packed.tobytes(), check=True)
 
 
 def _unpack(raw, channels, width, frames):

@@ -1,19 +1,4 @@
 """Cloud GPU (Colab Pro+) and Google Drive (rclone) adapters for music-restoration."""
-from rnext.cloud.colab_runner import (
-    DEFAULT_AUTH,
-    DEFAULT_GPU,
-    VALID_GPUS,
-    VALID_TASKS,
-    ColabError,
-    ColabJobConfig,
-    ColabJobPlan,
-    ColabJobResult,
-    build_colab_job_plan,
-    check_active_sessions,
-    ensure_session_stopped,
-    find_colab_bin,
-    run_colab_job,
-)
 from rnext.cloud.drive import (
     DEFAULT_REMOTE_BASE,
     DriveCheckResult,
@@ -64,3 +49,11 @@ __all__ = [
     "verify_one_way",
     "write_manifest",
 ]
+
+
+def __getattr__(name):
+    """Resolve legacy Colab exports without loading the GPU stack for Drive or metrics."""
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from rnext.cloud import colab_runner
+    return getattr(colab_runner, name)
