@@ -259,6 +259,19 @@ def test_default_declip_repairs_real_plateaus_without_moving_reliable_pcm(tmp_pa
     assert np.max(abs(y[mask])) > .25 * scale
 
 
+def test_repair_level_match_applies_only_to_declip_step_with_mask(tmp_path):
+    root = tmp_path / 'original'
+    root.mkdir()
+    t = np.arange(SR) / SR
+    # Persistent DC offset, ZERO clipping mask: de_dc + declip must NOT trigger level match.
+    wave = .4 * np.sin(2 * np.pi * 100 * t) + .04
+    write_flac24(root / 'dc.flac', wave[:, None], SR)
+    ids = _start(tmp_path, {'album_name': 'Test', 'input_roots': [str(root)], 'offline': True,
+                            'dest_local': str(tmp_path / 'release')})
+    trial = _render(tmp_path, ids, _step('de_dc'), _step('declip'))
+    assert not trial['no_op'] and trial['repair_level_match_db'] == 0.
+
+
 def test_backend_never_silently_falls_back(tmp_path, monkeypatch):
     args = _setup(tmp_path)
     monkeypatch.setitem(sys.modules, 'mr_dsp', None)

@@ -58,8 +58,9 @@ def excerpt(job: Job, track: Track, start: int, end: int) -> dict:
             'start_sample': start, 'end_sample': end, 'duration_s': len(clip) / sr}
 
 
-def _chain(x, sr, bits, steps):
+def _chain(x, sr, bits, steps, meta: dict | None = None):
     y = x
+    level_match_db = 0.
     for step in steps:
         name, params = step['tool'], step['params']
         if name == 'de_dc':
@@ -67,9 +68,22 @@ def _chain(x, sr, bits, steps):
         elif name == 'declip':
             if params['backend'] == 'python' and params['schedule'] != 'v4_default':
                 raise ToolError('INVALID_ARGUMENT', 'Python reference declip requires schedule=v4_default')
+            before = y
             with rust_backend.use_backend(params['backend'], schedule=params['schedule']):
                 mask, _ = diagnosis.clip_mask(y, sr, bits)
                 y, _ = mastering.multiscale_declip(y, sr, mask, **params)
+            if mask.any():
+                # Match v4 quality.tune(): remove only excess energy added by
+                # recovered peaks during this declip step, never mask later edits.
+                src_level = integrated_lufs(before, sr)
+                dst_level = integrated_lufs(y, sr)
+                if src_level is not None and dst_level is not None:
+                    comp = min(0., src_level - dst_level)
+                    if comp < -6.:
+                        raise ToolError('SAFETY_RAIL_FAILED', 'excessive_level_change')
+                    if comp < -.04:
+                        y = y * 10**(comp / 20)
+                        level_match_db += float(comp)
         elif name == 'transient_expand':
             native, _ = rust_backend.selected()
             expand = multiband_expand.expand if native is None else native.transient_expand
@@ -77,6 +91,8 @@ def _chain(x, sr, bits, steps):
                 y = expand(x, np.ascontiguousarray(y), sr, **params)
         elif name != 'identity':
             raise ToolError('INVALID_ARGUMENT', 'preview cannot be part of a master chain')
+    if meta is not None:
+        meta['repair_level_match_db'] = level_match_db
     return y
 
 
@@ -120,7 +136,12 @@ def render(job: Job, track: Track, source: dict, steps: list[dict]) -> dict:
         for step in steps:
             if step['tool'] == 'declip':
                 step['params'].setdefault('backend', job.backend)
-        y = _chain(x, sr, track.bits, steps)
+        chain_meta = {}
+        try:
+            y = _chain(x, sr, track.bits, steps, chain_meta)
+        except TypeError:
+            y = _chain(x, sr, track.bits, steps)
+        level_match_db = float(chain_meta.get('repair_level_match_db', 0.))
         identical = np.array_equal(x, y)
         target = job.output('candidates', candidate_id + (path.suffix if identical else '.flac'))
         # Never leave a rejected proposal at a candidate path, even on encoder failure.
@@ -131,18 +152,6 @@ def render(job: Job, track: Track, source: dict, steps: list[dict]) -> dict:
                 with path.open('rb') as src, stage.open('xb') as dst:
                     shutil.copyfileobj(src, dst)
             else:
-                if 'declip' in tools:
-                    # Match v4 quality.tune(): remove only excess energy added by
-                    # recovered peaks before peak control, Audio-QA and dynamic_arc.
-                    src_level = integrated_lufs(x, sr)
-                    dst_level = integrated_lufs(y, sr)
-                    if src_level is not None and dst_level is not None:
-                        comp = min(0., src_level - dst_level)
-                        if comp < -6.:
-                            raise ToolError('SAFETY_RAIL_FAILED', 'excessive_level_change')
-                        if comp < -.04:
-                            y = y * 10**(comp / 20)
-                            level_match_db = float(comp)
                 gain = min(0., mastering.DELIVERY_TARGET - diagnosis.peak_dbfs(y, sr))
                 write_flac24(stage, y * 10**(gain / 20), sr)
             del y
