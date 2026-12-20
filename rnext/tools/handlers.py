@@ -122,7 +122,8 @@ def _prepare_joins(job, track, row):
         raise ToolError('PCM_MISMATCH', 'unaligned full candidate')
     left, right = track != job.tracks[0], track != job.tracks[-1]
     edge = sr // 200
-    scaled = x * 10**(float(row.get('output_gain_db', 0.)) / 20)
+    edge_gain_db = float(row.get('output_gain_db', 0.)) + float(row.get('repair_level_match_db', 0.))
+    scaled = x * 10**(edge_gain_db / 20)
     if ((not left or np.array_equal(scaled[:edge], y[:edge]))
             and (not right or np.array_equal(scaled[-edge:], y[-edge:]))):
         return

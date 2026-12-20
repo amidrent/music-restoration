@@ -1,0 +1,34 @@
+{
+  "source": "held-out synthetic stereo rhythm patterns, linked brickwall limiting, composite hard clips, dense controls and libmp3lame 96k transcodes",
+  "sample_rate": 48000,
+  "seconds": 6,
+  "strength": 0.31,
+  "audio_qa": "offline_mock",
+  "counts": {
+    "dense_clean": 2,
+    "lossy": 2,
+    "composite": 2,
+    "brickwall": 2
+  },
+  "udn1": {
+    "min_dr14_delta_db": 2.089684201631317,
+    "min_crest_delta_db": 2.173348846681468,
+    "dense_clean_bit_exact": 2,
+    "false_positive_edits": 0
+  },
+  "unsupported_edit_rejections": [
+    "declip",
+    "transient_expand"
+  ],
+  "max_abs_corr_delta": 0.0033113486472218234,
+  "max_anchor_db": 0.17444254818194338,
+  "max_pumping_p95_db": 0.46075018597086015,
+  "boundaries": 7,
+  "new_edge_clicks": 0,
+  "max_tp_dbtp": -2.574808859557815,
+  "album_gain_db": 0.0,
+  "arc_drift_lu": 0.0027814565678134784,
+  "fullband_bypasses": 2,
+  "additive_tagged_previews": 2,
+  "max_observed_band_leak_rms": 2.701947125114236e-08
+}

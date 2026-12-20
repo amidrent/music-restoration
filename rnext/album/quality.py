@@ -411,7 +411,8 @@ def verify_boundaries(tracks, paths, plan):
         qa = item.get("qa")
         qa_data = qa.data if qa is not None else {}
         item_gain_db = float(plan["gain_db"]) + (
-            float(qa_data.get("output_gain_db", 0.)) if (strict and qa_data.get("accepted")) else 0.)
+            float(qa_data.get("output_gain_db", 0.)) + float(qa_data.get("repair_level_match_db", 0.))
+            if (strict and qa_data.get("accepted")) else 0.)
         item_gain = 10**(item_gain_db / 20)
         fmt = (rate, dst.shape[1])
         if previous:

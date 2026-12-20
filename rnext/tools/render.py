@@ -14,6 +14,7 @@ import numpy as np
 from rnext.album.pcm import decode, write_flac24
 from rnext.cloud.metrics import sha256_file
 from rnext.dsp import mastering, multiband_expand, rust_backend
+from rnext.dsp.album_profiler import integrated_lufs
 from rnext.dsp.de_dc import remove_dc
 from rnext.dsp.hf_preview import hf_preview
 from rnext.tools import diagnosis
@@ -97,6 +98,7 @@ def render(job: Job, track: Track, source: dict, steps: list[dict]) -> dict:
     tools = [s['tool'] for s in steps]
     extra = {}
     gain = 0.
+    level_match_db = 0.
     if 'hf_preview' in tools:
         if len(steps) != 1:
             raise ToolError('INVALID_ARGUMENT', 'hf_preview must be the only step')
@@ -129,6 +131,18 @@ def render(job: Job, track: Track, source: dict, steps: list[dict]) -> dict:
                 with path.open('rb') as src, stage.open('xb') as dst:
                     shutil.copyfileobj(src, dst)
             else:
+                if 'declip' in tools:
+                    # Match v4 quality.tune(): remove only excess energy added by
+                    # recovered peaks before peak control, Audio-QA and dynamic_arc.
+                    src_level = integrated_lufs(x, sr)
+                    dst_level = integrated_lufs(y, sr)
+                    if src_level is not None and dst_level is not None:
+                        comp = min(0., src_level - dst_level)
+                        if comp < -6.:
+                            raise ToolError('SAFETY_RAIL_FAILED', 'excessive_level_change')
+                        if comp < -.04:
+                            y = y * 10**(comp / 20)
+                            level_match_db = float(comp)
                 gain = min(0., mastering.DELIVERY_TARGET - diagnosis.peak_dbfs(y, sr))
                 write_flac24(stage, y * 10**(gain / 20), sr)
             del y
@@ -140,5 +154,6 @@ def render(job: Job, track: Track, source: dict, steps: list[dict]) -> dict:
     return {'candidate_id': candidate_id, 'track_id': track.track_id, 'steps': steps,
             'scope': 'excerpt' if 'excerpt_id' in source else 'full', 'excerpt_id': source.get('excerpt_id'),
             'source_sha256': source['sha256'], 'path': str(target), 'sha256': sha256_file(target),
-            'no_op': no_op, 'output_gain_db': gain, 'metrics': metrics,
+            'no_op': no_op, 'output_gain_db': gain, 'repair_level_match_db': level_match_db,
+            'metrics': metrics,
             'wall_s': time.monotonic() - start, **extra}

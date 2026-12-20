@@ -1,0 +1,193 @@
+{
+  "corpus_sha256": "49270e57d8d4782932082da5f006e88ed8506a0663d698ccfdf667de1cc23bd5",
+  "comparators": "baseline: pinned v4-cases.csv; A-SPADE and SS-PEW: hash-checked supplied PCM",
+  "metric": "scalar-aligned decoded SDR minus input SDR (dB); no time shift; strict paired wins",
+  "fidelity": "v4 50 ms envelope p95, spectral convergence and first differences; same aligned gain. LSD: mean frame RMS log magnitude error (dB), -120 dB floor, Hann 512/2048/8192, 75% overlap. Mean absolute 30-band RMS gap. FFmpeg ebur128 on unscaled FLAC.",
+  "proxy": "NON-LLM; minimum STFT L1/L2 over safe full declips, tuned on ties. If both fail dynamic_arc and limiting is diagnosed, retry the sparser schedule once with transient_expand strength=0.05, otherwise keep identity if none safe.",
+  "audio_qa": {
+    "status": "offline_mock",
+    "is_evidence": false,
+    "native_listening": false
+  },
+  "PEAQ": {
+    "available": false,
+    "reason": "no verified PEAQ/ViSQOL binary installed",
+    "fabricated": false
+  },
+  "arms": {
+    "v4-factory": {
+      "run": "full offline 40/40, decoded published FLAC",
+      "clean": {
+        "bit_exact_pcm": 10,
+        "repairs": 0,
+        "album_gain_db": 0.0
+      },
+      "schedules_damaged": {
+        "v4_default": 30
+      },
+      "damaged": {
+        "n": 30,
+        "wins": {
+          "baseline": 30,
+          "A-SPADE": 30,
+          "SS-PEW": 25
+        },
+        "median_delta_sdr_db": 19.363640097488467,
+        "median_sdr_db": 34.11035936128455,
+        "median_spectral_convergence_pct": 1.4861767827392196,
+        "median_envelope_p95_db": 0.048299424815363326,
+        "median_first_difference_error_pct": 4.5046161825904125,
+        "median_lsd_db": 1.4058309449535495,
+        "median_band_rms_gap_db": 0.1197166666666663,
+        "median_r128_lufs": -21.9,
+        "median_r128_tp_dbtp": -8.7
+      },
+      "holdout": {
+        "n": 21,
+        "wins": {
+          "baseline": 21,
+          "A-SPADE": 21,
+          "SS-PEW": 17
+        },
+        "median_delta_sdr_db": 17.286821393680118,
+        "median_sdr_db": 33.25332791277726,
+        "median_spectral_convergence_pct": 1.6548649581625314,
+        "median_envelope_p95_db": 0.04045694793265169,
+        "median_first_difference_error_pct": 5.3120608450684355,
+        "median_lsd_db": 1.3433195231157964,
+        "median_band_rms_gap_db": 0.10743333333333424,
+        "median_r128_lufs": -24.3,
+        "median_r128_tp_dbtp": -9.5
+      },
+      "ss_pew_nonwins_db": {
+        "a18_bassoon_sdr07": -1.3266978057496814,
+        "a58_guitar_sarasate_sdr07": -0.11202983214475282,
+        "a08_violin_sdr15": -0.5582610292784587,
+        "a18_bassoon_sdr15": -1.3456743951791807,
+        "a60_piano_schubert_sdr20": -0.05302015724194575
+      }
+    },
+    "v5-rust": {
+      "run": "full offline 40/40, decoded published FLAC",
+      "clean": {
+        "bit_exact_pcm": 10,
+        "repairs": 0,
+        "album_gain_db": 0.0
+      },
+      "schedules_damaged": {
+        "v5_tuned": 30
+      },
+      "damaged": {
+        "n": 30,
+        "wins": {
+          "baseline": 30,
+          "A-SPADE": 30,
+          "SS-PEW": 28
+        },
+        "median_delta_sdr_db": 19.993615035831688,
+        "median_sdr_db": 34.44061159988666,
+        "median_spectral_convergence_pct": 1.420938356482187,
+        "median_envelope_p95_db": 0.047623006235322105,
+        "median_first_difference_error_pct": 4.373085781553736,
+        "median_lsd_db": 1.4152532880460227,
+        "median_band_rms_gap_db": 0.11628333333333292,
+        "median_r128_lufs": -21.9,
+        "median_r128_tp_dbtp": -8.600000000000001
+      },
+      "holdout": {
+        "n": 21,
+        "wins": {
+          "baseline": 21,
+          "A-SPADE": 21,
+          "SS-PEW": 20
+        },
+        "median_delta_sdr_db": 17.788960489435322,
+        "median_sdr_db": 33.906432092521456,
+        "median_spectral_convergence_pct": 1.534453940755703,
+        "median_envelope_p95_db": 0.037485379016967024,
+        "median_first_difference_error_pct": 5.147433673379399,
+        "median_lsd_db": 1.3569132758925082,
+        "median_band_rms_gap_db": 0.1112000000000016,
+        "median_r128_lufs": -24.3,
+        "median_r128_tp_dbtp": -9.4
+      },
+      "ss_pew_nonwins_db": {
+        "a18_bassoon_sdr07": -0.985153656594413,
+        "a08_violin_sdr15": -0.20398856443148006
+      },
+      "sdr_gate_passed": true,
+      "ss_pew_target_met": true
+    },
+    "v5-agent-proxy": {
+      "run": "full offline 40/40, decoded published FLAC",
+      "clean": {
+        "bit_exact_pcm": 10,
+        "repairs": 0,
+        "album_gain_db": 0.0
+      },
+      "schedules_damaged": {
+        "v5_tuned": 8,
+        "v4_default": 22
+      },
+      "damaged": {
+        "n": 30,
+        "wins": {
+          "baseline": 30,
+          "A-SPADE": 30,
+          "SS-PEW": 26
+        },
+        "median_delta_sdr_db": 19.823698993195066,
+        "median_sdr_db": 34.44065290324811,
+        "median_spectral_convergence_pct": 1.4209381265374563,
+        "median_envelope_p95_db": 0.047480808635265964,
+        "median_first_difference_error_pct": 4.455322792826965,
+        "median_lsd_db": 1.4057950046623846,
+        "median_band_rms_gap_db": 0.1174166666666661,
+        "median_r128_lufs": -21.9,
+        "median_r128_tp_dbtp": -8.600000000000001
+      },
+      "holdout": {
+        "n": 21,
+        "wins": {
+          "baseline": 21,
+          "A-SPADE": 21,
+          "SS-PEW": 18
+        },
+        "median_delta_sdr_db": 17.286999096655443,
+        "median_sdr_db": 33.906460519767386,
+        "median_spectral_convergence_pct": 1.5344538386214748,
+        "median_envelope_p95_db": 0.03881973727939936,
+        "median_first_difference_error_pct": 5.3119065994473855,
+        "median_lsd_db": 1.3433010694579417,
+        "median_band_rms_gap_db": 0.1112000000000016,
+        "median_r128_lufs": -24.3,
+        "median_r128_tp_dbtp": -9.4
+      },
+      "ss_pew_nonwins_db": {
+        "a18_bassoon_sdr07": -1.324985922930658,
+        "a58_guitar_sarasate_sdr07": -0.1117484664048014,
+        "a08_violin_sdr15": -0.20398743321585044,
+        "a18_bassoon_sdr15": -1.3443942817485066
+      },
+      "trial_outcomes": {
+        "v5_tuned": {
+          "eligible": 30
+        },
+        "v4_default": {
+          "eligible": 30
+        },
+        "composite": {}
+      },
+      "sdr_gate_passed": false,
+      "ss_pew_target_met": false
+    }
+  },
+  "sdr_floors_db": {
+    "damaged": 19.364,
+    "holdout": 17.287
+  },
+  "sdr_gate_passed": false,
+  "ss_pew_release_decision_needed": [
+    "v5-agent-proxy"
+  ]
+}

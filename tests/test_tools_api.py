@@ -253,7 +253,10 @@ def test_default_declip_repairs_real_plateaus_without_moving_reliable_pcm(tmp_pa
     x, sr = decode(root / 'clip.flac')
     mask, _ = diagnosis.clip_mask(x, sr, 24)
     y, _ = decode(trial['path'])
-    assert np.array_equal(x[~mask], y[~mask]) and np.max(abs(y[mask])) > .25
+    assert trial['repair_level_match_db'] <= 0.
+    scale = 10**(trial['repair_level_match_db'] / 20)
+    assert np.max(abs(y[~mask] - x[~mask] * scale)) <= 2 * 2**-23
+    assert np.max(abs(y[mask])) > .25 * scale
 
 
 def test_backend_never_silently_falls_back(tmp_path, monkeypatch):
