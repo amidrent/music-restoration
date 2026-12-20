@@ -1,12 +1,14 @@
-"""Offline zero-phase four-band expansion with a stereo-linked attack detector."""
+"""Offline stereo-linked transient expansion with a four-band attack detector."""
 import numpy as np
 from scipy import signal
 
-from rnext.dsp.album_profiler import BAND_EDGES, spectrum_db
+from rnext.dsp.album_profiler import BAND_EDGES, pcm64, spectrum_db
 
 
 CROSSOVERS = (140., 800., 4500.)
 ANCHOR_DB = .8
+MAX_BOOST_DB = 9.5
+HARD_BOOST_CAP_DB = 11.5
 
 
 def split_bands(x, sr):
@@ -28,8 +30,7 @@ def split_bands(x, sr):
 
 
 def _band_blocks(x, sr, hop):
-    # Two passes over overlapping blocks trade three cheap lowpasses for not
-    # keeping four full stereo tracks per album worker. Discard filter edges.
+    # Bound the detector workspace per album worker. Discard filter edges.
     block = 1024 * hop
     halo = round(.08 * sr)  # >45 time constants at the lowest crossover
     for start in range(0, len(x), block):
@@ -38,7 +39,7 @@ def _band_blocks(x, sr, hop):
         yield start, end, [b[start-lo:end-lo] for b in split_bands(x[lo:hi], sr)]
 
 
-def _attack_gains(x, sr, hop, strength):
+def _attack_gains(x, sr, hop, strength, max_boost_db=MAX_BOOST_DB, hard_cap_db=HARD_BOOST_CAP_DB):
     frames = np.empty((4, (len(x)+hop-1)//hop))
     for start, end, bands in _band_blocks(x, sr, hop):
         offsets = np.arange(0, end-start, hop)
@@ -57,10 +58,22 @@ def _attack_gains(x, sr, hop, strength):
     share = frames / np.maximum(1e-20, frames.sum(axis=0))
     onsets *= np.clip((share - .001) / .009, 0., 1.)
     coincidence = np.minimum(np.maximum(onsets[0], onsets[3]), np.sort(onsets, axis=0)[-2])
-    # Most of the boost stays in the bands that actually attacked. A steady
-    # midrange over a kick/snare receives at most a small linked lift.
-    linked = np.minimum(2., .75*coincidence)
-    return strength * np.minimum(14., linked + 2.*np.minimum(onsets, 1.5*coincidence))
+    # Undo bus limiting with one broadband lift. Boosting individual bands
+    # instead can detach the kick from guitars and change L/R correlation.
+    gain_db = strength * max_boost_db * np.tanh(1.85 * coincidence / max_boost_db)
+    return np.minimum(hard_cap_db, gain_db)
+
+
+def _smooth_interp(length, centres, values):
+    """C1 smoothstep on a uniform frame grid, constant outside the centres."""
+    if len(values) == 1:
+        return np.full(length, float(values[0]), dtype=np.float64)
+    pos = np.clip((np.arange(length) - centres[0]) / (centres[1] - centres[0]),
+                  0., len(values) - 1.)
+    lo = np.minimum(np.floor(pos).astype(np.intp), len(values) - 2)
+    u = pos - lo
+    u = u * u * (3. - 2. * u)
+    return values[lo] + u * (values[lo + 1] - values[lo])
 
 
 def _match_rms(x, reference):
@@ -72,7 +85,9 @@ def _match_rms(x, reference):
 
 def spectral_anchor(source, y, sr, target=None):
     """Close the loop on measured level-independent 30-band power, not EQ gains."""
-    target = spectrum_db(source, sr) if target is None else np.asarray(target)
+    target = spectrum_db(source, sr) if target is None else np.asarray(target, dtype=np.float64)
+    if target.shape != (len(BAND_EDGES) - 1,) or not np.isfinite(target).all():
+        raise ValueError('expected a finite 30-band spectral target')
     taps = 2 ** int(np.ceil(np.log2(sr/6))) + 1
     edges = BAND_EDGES[:-1]
     active = edges < sr/2
@@ -95,23 +110,30 @@ def spectral_anchor(source, y, sr, target=None):
             if np.max(abs(target - spectrum_db(blend, sr))) <= ANCHOR_DB - .03:
                 y = blend
                 break
+        else:
+            raise ValueError('spectral anchor exceeds the tonal budget')
     return _match_rms(y, source)
 
 
-def expand(source, repaired, sr, strength=1., target=None):
-    """Recover attack contrast relative to each band's recent sustain level.
+def expand(source, repaired, sr, strength=1.0, target=None, *,
+           max_boost_db=MAX_BOOST_DB, hard_cap_db=HARD_BOOST_CAP_DB):
+    """Apply one smooth gain to both channels of sample-major repaired PCM.
 
-    Coincidence in bass/treble and a second band distinguishes percussive
-    attacks from level modulation in a lone vocal band. Interpolate the linked
-    gains in time; no instantaneous sample waveshaping or synthetic impulses.
+    The source supplies the tonal and RMS references, and is the exact output
+    at zero strength. Legacy v3 recipes can drive the soft knee up to 1.5;
+    the v5 tool limits strength to 1.0.
     """
+    if not 0 <= strength <= 1.5:
+        raise ValueError('strength must be in [0, 1.5]')
+    if not 0 < max_boost_db <= MAX_BOOST_DB or not 0 < hard_cap_db <= HARD_BOOST_CAP_DB:
+        raise ValueError('invalid transient boost limits')
+    if source.shape != repaired.shape:
+        raise ValueError('source and repaired PCM shapes must match')
+    if strength == 0.:
+        return source.copy()
+    source, repaired = pcm64(source, sr), pcm64(repaired, sr)
     hop = max(1, round(.004 * sr))
-    gains_db = _attack_gains(repaired, sr, hop, strength)
-    centres = np.arange(gains_db.shape[1])*hop + (hop-1)/2
-    y = np.zeros_like(repaired)
-    for start, end, bands in _band_blocks(repaired, sr, hop):
-        indices = np.arange(start, end)
-        for band, gain in zip(bands, gains_db):
-            envelope = 10 ** (np.interp(indices, centres, gain) / 20)
-            y[start:end] += band * envelope[:, None]
-    return spectral_anchor(source, y, sr, target)
+    gains_db = _attack_gains(repaired, sr, hop, strength, max_boost_db, hard_cap_db)
+    centres = np.arange(len(gains_db))*hop + (hop-1)/2
+    envelope = 10 ** (_smooth_interp(len(repaired), centres, gains_db) / 20)
+    return spectral_anchor(source, repaired * envelope[:, None], sr, target)

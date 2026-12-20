@@ -1,6 +1,7 @@
 //! Native kernels for interleaved, finite mono/stereo PCM.
 mod meters;
 mod solver;
+mod transient;
 
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -224,5 +225,6 @@ fn mr_dsp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(meters::supported_peaks, m)?)?;
     m.add_function(wrap_pyfunction!(meters::true_peak_oversampled, m)?)?;
     m.add_function(wrap_pyfunction!(meters::block_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(transient::transient_expand, m)?)?;
     Ok(())
 }

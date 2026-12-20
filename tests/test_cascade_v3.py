@@ -169,3 +169,42 @@ def test_rejected_encode_publishes_no_album(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match='encoded waveform differs'):
         cli.restore_album(src, out, cascade_v3=True, workers=1)
     assert not list(out.iterdir())
+
+
+def test_stereo_cohesive_expansion_preserves_image_and_bounds_dr():
+    from scripts import agent_tune as tune
+
+    t = np.arange(SR * 9) / SR
+    age = t % .25
+    rng = np.random.default_rng(77)
+    # Mono kick/snare + stereo double-tracked guitars (~DR 3.8).
+    note = np.where(t % 1 < .5, 98., 110.)
+    p = 2 * np.pi * np.cumsum(note) / SR
+    gtr_l = .36 * np.tanh(2 * (np.sin(p) + .55 * np.sin(1.5 * p + .2)))
+    gtr_r = .36 * np.tanh(2 * (np.sin(p + .45) + .55 * np.sin(1.5 * p + .65)))
+    bass = .22 * np.sin(.5 * p)
+    noise_l = np.convolve(rng.standard_normal(len(t)), [.25, .5, .25], mode='same')
+    noise_r = np.convolve(rng.standard_normal(len(t)), [.25, .5, .25], mode='same')
+    drum_l = 1.7 * np.exp(-age / .028) * (np.sin(2 * np.pi * 65 * age) + .45 * noise_l)
+    drum_r = 1.7 * np.exp(-age / .028) * (np.sin(2 * np.pi * 65 * age) + .45 * noise_r)
+    left = .87 * np.tanh(1.8 * (gtr_l * (.5 + .5 * np.exp(-age / .12)) + bass + drum_l))
+    right = .87 * np.tanh(1.8 * (gtr_r * (.5 + .5 * np.exp(-age / .12)) + bass + drum_r))
+    x = np.column_stack([left, right])
+    assert 3.0 <= F.tt_dr(x, SR)[1] <= 5.0
+
+    outputs, report = run_album({'stereo_metal': (x, SR)})
+    y = outputs['stereo_metal']
+    row = report['tracks']['stereo_metal']
+    dr_out = F.tt_dr(y, SR)[1]
+    assert 8.0 <= dr_out <= 13.5
+    assert true_peak_dbfs(y, SR) <= -1.0
+    assert row['qc']['spikes'] == 0
+    assert row['qc']['max_spectral_drift_db'] <= .8
+
+    # At tuned moderate strength, cohesive stereo-linked expansion passes all
+    # full-track stereo phase and pumping gates.
+    out_mid, rep_mid = run_album({'stereo_metal': (x, SR)}, Recipe(strength=.5))
+    mid_row = rep_mid['tracks']['stereo_metal']
+    metrics = tune.measure(x, out_mid['stereo_metal'], SR, mid_row['profile'], mid_row['qc'])
+    assert metrics.dr_gain > 2.5
+    assert metrics.safe(-1.0)
