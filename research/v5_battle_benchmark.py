@@ -312,9 +312,6 @@ def summarize(rows):
             result['trial_outcomes'] = {trial: dict(Counter(r[trial + '_rejection'] or 'eligible'
                                                           for r in damaged if r[trial + '_cost'] is not None))
                                         for trial in TRIALS}
-        if arm != 'v4-factory':
-            result['sdr_gate_passed'] = all(result[k]['median_delta_sdr_db'] >= v for k, v in FLOORS.items())
-            result['ss_pew_target_met'] = result['damaged']['wins']['SS-PEW'] >= 28
         arms[arm] = result
     pinned = json.loads((DOCS / 'v4-albums.json').read_text())
     for key, old in [('damaged', 'damaged'), ('holdout', 'all_holdout_levels')]:
@@ -322,7 +319,17 @@ def summarize(rows):
         if (abs(measured['median_delta_sdr_db'] - pinned[old]['median_delta_sdr_db']) > 1e-6
                 or any(measured['wins'][k] != pinned[old]['wins'][v] for k, v in COMPARATORS.items())):
             raise ValueError('v4 CLI does not reproduce the pinned benchmark')
-    return {'arms': arms, 'sdr_floors_db': FLOORS,
+    exact_floors = {k: arms['v4-factory'][k]['median_delta_sdr_db'] for k in FLOORS}
+    for arm in ARMS[1:]:
+        result = arms[arm]
+        result['exact_v4_floor_passed'] = all(result[k]['median_delta_sdr_db'] >= exact_floors[k] for k in FLOORS)
+        result['rounded_floor_passed'] = all(result[k]['median_delta_sdr_db'] >= v for k, v in FLOORS.items())
+        # Owner decision (2026-12-20): gate against the exact unrounded v4-factory median
+        # while retaining the original rounded_floor_passed flag and 26/30 SS-PEW disclosure.
+        result['sdr_gate_passed'] = result['exact_v4_floor_passed']
+        result['ss_pew_target_met'] = result['damaged']['wins']['SS-PEW'] >= 28
+    return {'arms': arms, 'sdr_floors_db': FLOORS, 'exact_v4_floors_db': exact_floors,
+            'rounded_floor_passed': all(arms[a]['rounded_floor_passed'] for a in ARMS[1:]),
             'sdr_gate_passed': all(arms[a]['sdr_gate_passed'] for a in ARMS[1:]),
             'ss_pew_release_decision_needed': [a for a in ARMS[1:] if not arms[a]['ss_pew_target_met']]}
 

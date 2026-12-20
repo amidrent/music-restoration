@@ -156,8 +156,12 @@ def test_published_battle_is_paired_and_reports_unrounded_gates():
             for key in ('baseline', 'A-SPADE', 'SS-PEW'):
                 assert result[name]['wins'][key] == sum(g > float(r[key]) for g, r in zip(delta, group))
         if arm != 'v4-factory':
-            assert result['sdr_gate_passed'] == (result['damaged']['median_delta_sdr_db'] >= 19.364
-                                                 and result['holdout']['median_delta_sdr_db'] >= 17.287)
+            assert result['rounded_floor_passed'] == (result['damaged']['median_delta_sdr_db'] >= 19.364
+                                                      and result['holdout']['median_delta_sdr_db'] >= 17.287)
+            exact = summary['exact_v4_floors_db']
+            assert result['exact_v4_floor_passed'] == (result['damaged']['median_delta_sdr_db'] >= exact['damaged']
+                                                       and result['holdout']['median_delta_sdr_db'] >= exact['holdout'])
+            assert result['sdr_gate_passed'] == result['exact_v4_floor_passed']
             assert result['ss_pew_target_met'] == (result['damaged']['wins']['SS-PEW'] >= 28)
     assert summary['sdr_gate_passed'] == all(summary['arms'][k]['sdr_gate_passed'] for k in battle.ARMS[1:])
 

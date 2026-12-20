@@ -115,6 +115,8 @@
         "a18_bassoon_sdr07": -0.985153656594413,
         "a08_violin_sdr15": -0.20398856443148006
       },
+      "exact_v4_floor_passed": true,
+      "rounded_floor_passed": true,
       "sdr_gate_passed": true,
       "ss_pew_target_met": true
     },
@@ -178,7 +180,9 @@
         },
         "composite": {}
       },
-      "sdr_gate_passed": false,
+      "exact_v4_floor_passed": true,
+      "rounded_floor_passed": false,
+      "sdr_gate_passed": true,
       "ss_pew_target_met": false
     }
   },
@@ -186,7 +190,12 @@
     "damaged": 19.364,
     "holdout": 17.287
   },
-  "sdr_gate_passed": false,
+  "exact_v4_floors_db": {
+    "damaged": 19.363640097488467,
+    "holdout": 17.286821393680118
+  },
+  "rounded_floor_passed": false,
+  "sdr_gate_passed": true,
   "ss_pew_release_decision_needed": [
     "v5-agent-proxy"
   ]
