@@ -65,3 +65,23 @@ def test_mcp_protocol_errors_do_not_break_next_frame(tmp_path):
     assert [r['error']['code'] for r in replies[:-1]] == [-32700, -32600, -32600, -32601, -32602, -32602]
     assert [r['id'] for r in replies] == [None, None, None, 'a', 'b', 'c', 'd']
     assert replies[-1]['result']['serverInfo']['name'] == 'mr'
+
+
+def test_mcp_rejects_oversized_and_invalid_utf8_frames_and_recovers(tmp_path):
+    work = tmp_path / 'work'
+    oversized = b'{"x":"' + b'a' * (1_048_576 + 128) + b'"}\n'
+    payload = b'\xff\xfe\n' + oversized + (_request('ok', 'initialize') + '\n').encode('utf-8')
+    result = subprocess.run([str(ROOT / 'mr'), 'tools-mcp', '--work-dir', str(work)],
+                            cwd=tmp_path, input=payload, capture_output=True, timeout=60, check=True)
+    replies = [json.loads(line) for line in result.stdout.decode('utf-8').splitlines()]
+    assert [r['error']['code'] for r in replies[:-1]] == [-32700, -32600]
+    assert replies[-1]['id'] == 'ok' and replies[-1]['result']['serverInfo']['name'] == 'mr'
+
+
+def test_mcp_oversized_frame_without_trailing_newline(tmp_path):
+    work = tmp_path / 'work'
+    payload = b'{' * (1_048_576 + 64)
+    result = subprocess.run([str(ROOT / 'mr'), 'tools-mcp', '--work-dir', str(work)],
+                            cwd=tmp_path, input=payload, capture_output=True, timeout=60, check=True)
+    replies = [json.loads(line) for line in result.stdout.decode('utf-8').splitlines()]
+    assert len(replies) == 1 and replies[0]['error']['code'] == -32600

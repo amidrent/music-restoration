@@ -11,6 +11,7 @@ from rnext.tools import handlers, schema
 from rnext.tools.manifest import ToolError
 
 _VERSIONS = ('2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25')
+MAX_LINE_BYTES = 1_048_576
 
 
 def _error(request_id, code, message):
@@ -67,22 +68,57 @@ class Server:
         return {'jsonrpc': '2.0', 'id': request_id, 'result': data}
 
 
+def _iter_frames(stream, max_bytes: int):
+    """Yield bounded UTF-8 lines as (text, error) without buffering unbounded input."""
+    raw = getattr(stream, 'buffer', None)
+    while True:
+        chunk = (raw or stream).readline(max_bytes + 1)
+        if not chunk:
+            return
+        if raw is not None:
+            size = len(chunk)
+            newline = chunk.endswith(b'\n')
+        else:
+            size = len(chunk.encode('utf-8', errors='replace'))
+            newline = chunk.endswith('\n')
+        if size > max_bytes:
+            if not newline:
+                while True:
+                    tail = (raw or stream).readline(65536)
+                    if not tail or tail.endswith(b'\n' if raw is not None else '\n'):
+                        break
+            yield None, _error(None, -32600, 'Frame exceeds size limit')
+            continue
+        if raw is not None:
+            try:
+                line = chunk.decode('utf-8')
+            except UnicodeDecodeError:
+                yield None, _error(None, -32700, 'Parse error')
+                continue
+        else:
+            line = chunk
+        yield line, None
+
+
 def serve(work_dir: Path, stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
-    """Serve one request per UTF-8 line, reserving stdout exclusively for protocol frames."""
+    """Serve one request per bounded UTF-8 line, reserving stdout exclusively for protocol frames."""
     server = Server(work_dir)
     output = stdout or sys.stdout
-    for line in stdin or sys.stdin:
-        try:
-            request = strict_json(line)
-        except (ValueError, RecursionError):
-            response = _error(None, -32700, 'Parse error')
+    for line, frame_error in _iter_frames(stdin or sys.stdin, MAX_LINE_BYTES):
+        if frame_error is not None:
+            response = frame_error
         else:
             try:
-                with redirect_stdout(sys.stderr):
-                    response = server.dispatch(request)
-            except Exception:
-                response = _error(request.get('id') if isinstance(request, dict) else None,
-                                  -32603, 'Internal error')
+                request = strict_json(line)
+            except (ValueError, RecursionError):
+                response = _error(None, -32700, 'Parse error')
+            else:
+                try:
+                    with redirect_stdout(sys.stderr):
+                        response = server.dispatch(request)
+                except Exception:
+                    response = _error(request.get('id') if isinstance(request, dict) else None,
+                                      -32603, 'Internal error')
         if response is not None:
             print(canonical(response), file=output, flush=True)
     return 0
