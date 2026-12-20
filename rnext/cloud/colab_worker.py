@@ -22,7 +22,7 @@ from zipfile import ZipFile
 import numpy as np
 
 # Local compatibility export. The standalone VM script embeds the same function.
-if __package__:
+if globals().get("__package__"):
     from rnext.album.pcm import write_flac24
 
 STEM_TASKS = ('demucs', 'bs_roformer')

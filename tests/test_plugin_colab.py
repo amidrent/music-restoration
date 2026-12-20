@@ -80,7 +80,7 @@ def test_rendered_worker_encodes_without_an_album_install(tmp_path, monkeypatch)
     program = worker.render_worker_script(task="gpu_smoke", input_filename="a.wav", output_filename="a.flac")
     tree = ast.parse(program)
     tree.body.pop()  # Bind the standalone definitions without invoking CUDA.
-    namespace = {"__package__": None}
+    namespace = {}
     monkeypatch.setitem(sys.modules, "rnext.album.pcm", None)
     exec(compile(tree, "<standalone worker>", "exec"), namespace)
     x = np.array([[-1., 1. - 2**-23], [2**-23, -2**-23]] * 256)
