@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import fft
 
+from rnext.dsp import rust_backend
 from rnext.dsp.clip_detector import detect_hard_clip_v2
 from rnext.dsp.contour import true_peak_dbfs
 from rnext.dsp.declip_methods import _enforce_consistency, _rate_scaled_frame, _validate_inputs
@@ -25,7 +26,7 @@ CEILING = -1.0
 DELIVERY_TARGET = -1.06
 
 
-def supported_peaks(x, sr, bits, mask):
+def supported_peaks(x, sr, bits, mask, *, backend=None):
     """Veto sampled sinusoids and sections lacking reliable amplitude information.
 
     A sine with its crest halfway between samples has a two-sample plateau
@@ -34,6 +35,10 @@ def supported_peaks(x, sr, bits, mask):
     The absolute sum of the four error coefficients is at most eight.
     Allow 1.5 LSB per sample for rounding and triangular dither.
     """
+    native, _ = rust_backend.selected(backend)
+    if native is not None:
+        return native.supported_peaks(np.ascontiguousarray(x, dtype=np.float64), sr, bits,
+                                      np.ascontiguousarray(mask))
     if not mask.any():
         return mask
     checked = mask.copy()
@@ -142,11 +147,24 @@ class ReconstructionBlock:
         return _solve(self.source, self.mask, self.frames, self.iterations)
 
 
-def multiscale_declip(x, sr, mask, *, iterations=DEFAULT_ITERATIONS, block_seconds=9.0, execute=None):
+def multiscale_declip(x, sr, mask, *, iterations=DEFAULT_ITERATIONS, block_seconds=9.0,
+                      execute=None, backend=None, weights=None, schedule=None):
     """Return pre-gain PCM and metadata. Blocks overlap with complementary weights."""
+    native, default_schedule = rust_backend.selected(backend)
+    schedule = default_schedule if schedule is None else schedule
     _validate_inputs(x, sr, mask)
     if type(iterations) is not int or iterations < 1 or not np.isfinite(block_seconds) or block_seconds <= 0:
         raise ValueError("invalid solver budget")
+    if native is not None:
+        # Decoders supply float32 PCM. Keep the extension ABI float64 and return
+        # the original dtype to album gain, checkpoint and PCM24 code.
+        y, meta = native.multiscale_declip(
+            np.ascontiguousarray(x, dtype=np.float64), sr, np.ascontiguousarray(mask),
+            iterations=iterations, block_seconds=block_seconds, execute=execute,
+            weights=weights, schedule=schedule)
+        return y.astype(x.dtype, copy=False), meta
+    if schedule != 'v4_default' or weights is not None:
+        raise ValueError('Python reference requires v4_default and weights=None')
     frame = _rate_scaled_frame(sr, 8192, min_frame=1024, max_frame=16384)
     frames = (frame, frame * 2, frame // 2)
     block = max(8 * frame, min(524288, round(sr * block_seconds)))

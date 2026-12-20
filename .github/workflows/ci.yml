@@ -21,12 +21,27 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Install system tools, package and dev extras
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg flac shntool cuetools
+          python -m venv .venv
+          source .venv/bin/activate
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
+
+      - name: Build and test Rust DSP
+        working-directory: crates/mr-dsp
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/mr-dsp
+        run: |
+          source ../../.venv/bin/activate
+          maturin develop --release
+          cargo test --release --locked
+          python -c 'import mr_dsp'
 
       - name: Create a CI-local workspace config
         # config/workspace.json is machine-local and gitignored (see

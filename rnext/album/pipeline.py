@@ -20,6 +20,7 @@ from rnext.album.pcm import write_flac24
 from rnext.album.store import STAGES, State, exclusive, fingerprint, inventory
 from rnext.cloud.metrics import sha256_file
 from rnext.dsp.mastering import DEFAULT_ITERATIONS, EXTENDED_ITERATIONS
+from rnext.dsp.rust_backend import use_backend
 
 DISCOVER, DIAGNOSE, RESTORE, QA, TAG, PUBLISH = STAGES
 
@@ -41,12 +42,19 @@ class Request:
     require_metadata: bool = False
     version: int = 4
     extended_declip: bool = False
+    backend: str = "rust"
+    auto: bool = False
+    enable_colab: bool = False
 
     def __post_init__(self):
         if not self.name.strip() or self.version != 4:
             raise ValueError("empty name or unsupported pipeline version")
         if self.offline and (self.tracker or self.cu_micro or self.phone is not None):
             raise ValueError("offline mode does not use tracker, Colab or ADB")
+        if self.backend not in ("rust", "python"):
+            raise ValueError("unknown DSP backend")
+        if type(self.auto) is not bool or type(self.enable_colab) is not bool:
+            raise ValueError("invalid album mode")
         if type(self.extended_declip) is not bool:
             raise ValueError("invalid declipping schedule")
         for value, limit in ((self.usd_micro, MAX_USD_MICRO), (self.cu_micro, 10000000)):
@@ -56,8 +64,11 @@ class Request:
     def saved_config(self):
         """Keep every existing default job ID, including its listening ledger."""
         config = asdict(self)
-        if not self.extended_declip:
-            del config["extended_declip"]
+        for field in ("extended_declip", "auto", "enable_colab"):
+            if not config[field]:
+                del config[field]
+        if self.backend == "rust":
+            del config["backend"]
         return config
 
 
@@ -306,7 +317,9 @@ def process(state: State, request: Request, *, critic=None, catalog=None, drive_
     # Different options create different job IDs and budgets. Serialize jobs
     # competing for the same local destination before either can spend.
     lock = state.root / ("dest-" + fingerprint(str(dest.resolve())) + ".lock")
-    with exclusive(lock), state.run(request.saved_config()) as job:
+    schedule = "v5_tuned" if request.auto and request.backend == "rust" else "v4_default"
+    with (use_backend(request.backend, schedule=schedule), exclusive(lock),
+          state.run(request.saved_config()) as job):
         notify(DISCOVER, job)
         if request.cu_micro:
             recover_interrupted()
@@ -373,8 +386,12 @@ def process(state: State, request: Request, *, critic=None, catalog=None, drive_
                                   lambda out: adjudicate(t, out),
                                   valid=lambda saved: terminal(saved.data))
         choices = [[t["sha256"], t["qa"].digest, t["proposal"].digest] for t in tracks]
-        plan = state.step(job, QA, "headroom", [choices, peaks.POLICY], lambda _: quality.plan_album(
-            tracks, allow_clean_trim=request.allow_clean_trim)).data
+        # A v4 ledger can resume under Rust, but its three-meter headroom
+        # checkpoint must not bypass the additional native grids.
+        policy = peaks.RUST_POLICY if request.backend == "rust" else peaks.POLICY
+        plan = state.step(job, QA, "headroom", [choices, policy], lambda _: {
+            **quality.plan_album(tracks, allow_clean_trim=request.allow_clean_trim),
+            "peak_policy": policy}).data
         for t in tracks:
             if t["id"] in plan.get("reverted", ()):
                 # Preserve the paid or mock decision in its original checkpoint.

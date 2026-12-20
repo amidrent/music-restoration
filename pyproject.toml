@@ -23,13 +23,20 @@ dependencies = [
 ]
 
 [project.scripts]
-mr = "mr_cli.__main__:main"
+mr = "scripts.mr_cli.__main__:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0"]
+dev = ["pytest>=7.0", "maturin>=1.9.4,<2"]
+
+[tool.maturin]
+manifest-path = "crates/mr-dsp/Cargo.toml"
+module-name = "mr_dsp"
+python-packages = ["rnext", "scripts/mr_cli"]
+bindings = "pyo3"
+locked = true
 
 [tool.setuptools]
-packages = ["rnext", "rnext.cloud", "rnext.dsp", "rnext.ml", "rnext.phone", "rnext.album", "rnext.plugins", "mr_cli"]
+packages = ["rnext", "rnext.cloud", "rnext.dsp", "rnext.ml", "rnext.phone", "rnext.album", "rnext.plugins", "scripts.mr_cli", "mr_cli"]
 package-dir = {mr_cli = "scripts/mr_cli"}
 
 [tool.pytest.ini_options]

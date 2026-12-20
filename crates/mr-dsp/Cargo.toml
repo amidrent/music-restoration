@@ -1,0 +1,22 @@
+[package]
+name = "mr-dsp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT AND BSD-3-Clause"
+publish = false
+
+[lib]
+name = "mr_dsp"
+crate-type = ["cdylib"]
+
+[dependencies]
+numpy = "0.30"
+pyo3 = "0.30"
+rayon = "1.11"
+# Match scipy.fft's real FFT butterflies, including float32 rounding.
+rlx-pocketfft = "0.2.19"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

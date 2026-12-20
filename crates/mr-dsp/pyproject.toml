@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "mr-dsp"
+requires-python = ">=3.10"
+dynamic = ["version"]
+license = "MIT AND BSD-3-Clause"
+license-files = ["LICENSE-FFT.txt"]
+dependencies = ["numpy>=1.24", "scipy>=1.10"]
+
+[tool.maturin]
+bindings = "pyo3"
+module-name = "mr_dsp"
+locked = true

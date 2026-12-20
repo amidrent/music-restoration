@@ -28,12 +28,13 @@ These overlapping groups come from ten public 44.1 kHz mono recordings with arti
 
 ## Start offline
 
-From the checkout on a POSIX system with Python 3.10+, FFmpeg and ffprobe, install the CLI and check dependencies. See [setup](docs/setup.md) for system packages and optional skills.
+From the checkout on a POSIX system with Python 3.10+, stable Rust (including Cargo), FFmpeg and ffprobe, install the CLI and check dependencies. See [setup](docs/setup.md) for system packages and optional skills.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[dev]'
+python -m pip install -e '.[dev]'  # includes maturin
+(cd crates/mr-dsp && maturin develop --release)
 mr doctor --offline
 ```
 
@@ -42,6 +43,10 @@ Put an authorized lossless edition in `input` and choose a fresh output director
 ```bash
 mr add-album "Artist - Album" --source ./input --offline --out ./release
 ```
+
+`add-album` defaults to `--backend rust` and fails if `mr_dsp` is missing. `--backend python` selects the v4 reference without Rust. Both use `v4_default` unless you opt into `--auto` with Rust for `v5_tuned`.
+
+Run `PYTHONPATH=. python crates/mr-dsp/bench.py` for three warm 400-iteration trials on a 30 s excerpt and the full 180 s 44.1 kHz stereo fixture. The default signal is the repository’s synthetic music with clipped attacks. Add `--signal chords` to stress continuous overload: fewer unchanged windows can be reused.
 
 Offline mode uses local processing and a mock critic. It skips network and device access. To try the report without supplying music, generate a stereo demo instead.
 

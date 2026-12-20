@@ -7,7 +7,11 @@ import subprocess
 import numpy as np
 from scipy import signal
 
+from rnext.dsp.rust_backend import selected
+
+# The standalone v4 policy also identifies the archived 64-case stress sweep.
 POLICY = "polyphase4-r128-kaiser8-v1"
+RUST_POLICY = "polyphase4-r128-kaiser8-seam16-v2"
 
 
 def _maximum(raw, key, *, silence=False):
@@ -25,14 +29,21 @@ def _maximum(raw, key, *, silence=False):
     return max(readings)
 
 
-def measure(x, sr, four_x_db, *, timeout=1800):
-    """Keep the largest of three estimates. Input can exceed unity before trim.
+def measure(x, sr, four_x_db, *, timeout=1800, backend=None):
+    """Keep every independent reading. Input can exceed unity before trim.
 
     FFmpeg's R128 meter and the native 4x grid can both miss a maximum
     between their respective sampling instants. Measure a longer 8x sinc
     interpolator too. Only scalar readings cross the output pipes. Padding
     flushes the trailing partial 100 ms block and never reaches the master.
     """
+    native, _ = selected(backend)
+    meters = {}
+    if native is not None:
+        meters = native.true_peak_oversampled(np.ascontiguousarray(x, dtype=np.float64), sr)
+        if (meters.keys() != {'poly4_dbfs', 'kaiser8_dbfs', 'seam16_dbfs'}
+                or not all(math.isfinite(db) for db in meters.values())):
+            raise ValueError('invalid native peak readings')
     chain = (
         f"apad=pad_len={sr // 5},ebur128=peak=true:metadata=1,"
         r"ametadata=print:key=lavfi.r128.true_peak:file=pipe\\:2,"
@@ -51,7 +62,8 @@ def measure(x, sr, four_x_db, *, timeout=1800):
     upper = 20 * math.log10(r128 + .0005) if r128 else -240.
     if not math.isfinite(four_x_db):
         raise ValueError("invalid polyphase peak")
-    return {"polyphase4_dbtp": four_x_db, "r128_upper_dbtp": upper, "kaiser8_dbtp": high}
+    return {"polyphase4_dbtp": four_x_db, "r128_upper_dbtp": upper, "kaiser8_dbtp": high,
+            **meters}
 
 
 _SEAM_FILTER = signal.firwin(2*48*16+1, 1/16, window=("kaiser", 10))

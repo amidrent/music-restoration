@@ -6,7 +6,7 @@
 #   ./install.sh release-restore add-lyrics phone-music
 #   ./install.sh --skills-dir D     # symlink into a custom dir (any agent)
 #   ./install.sh --copy             # copy instead of symlink (updates need re-run)
-#   ./install.sh --venv             # also create .venv and pip-install requirements
+#   ./install.sh --venv             # create .venv and build mr_dsp (requires stable Rust)
 #   ./install.sh --install-tools    # try to install MISSING system tools via the detected
 #                                   # package manager (no sudo: brew runs directly; for
 #                                   # apt-get/dnf/pacman the ready command is printed)
@@ -159,7 +159,13 @@ if [[ $VENV -eq 1 ]]; then
   # shellcheck disable=SC1091
   source .venv/bin/activate
   python3 -m pip install -q -r requirements.txt
-  python3 -m pip install -q -e .
+  python3 -m pip install -q -e . 'maturin>=1.9.4,<2'
+  if have cargo && have rustc; then
+    (cd crates/mr-dsp && maturin develop --release)
+  else
+    say "  MISSING stable Rust: install rustc and Cargo and re-run --venv, or use --backend python"
+    fail=1
+  fi
   say "  ok      .venv created (activate it, or run scripts with .venv/bin/python3)"
 fi
 
