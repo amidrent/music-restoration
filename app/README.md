@@ -1,5 +1,9 @@
 # restore-listen — blind comparison player
 
+> **Legacy / frozen.** The blind ABX player in the album’s self-contained
+> `report.html` supersedes this Electron app. These instructions are retained
+> for replaying historical excerpt packs.
+
 An Electron wrapper over the excerpt sets: it compares variants of processing for
 the same spot in a track with **loudness automatically matched** (LUFS, not RMS),
 with blind A/B/C labeling and recorded ratings.
