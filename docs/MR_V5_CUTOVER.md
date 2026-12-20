@@ -1,6 +1,6 @@
 # Music Restoration v5 cutover
 
-**v5 shifts from a rigid single-path factory to an agentic DSP toolset over unbreakable v4 safety rails.**
+**v5 shifts from a rigid single-path factory to an agentic DSP toolset over validated v4 safety rails.**
 The hot multiresolution declipper, peak meters, block statistics, and stereo-linked transient expander now run in Rust/PyO3 (`crates/mr-dsp`), exposed through `mr tools` (JSON CLI) and `mr tools-mcp` (stdlib JSON-RPC 2.0 stdio), while `mr add-album --auto` remains available as the deterministic baseline.
 
 All offline benchmarks, safety gates, E4 freeze checks, cross-family blind reviews (`T1–T7`), a live Google Drive release verification (`7/7` files), and three live `gpt-6.3-astra` Audio-QA calls (`$0.0307` estimated, `$0.2236` reserved vs `$2.00` cap, `0 CU`) completed on 2026-12-20.
@@ -42,7 +42,7 @@ Source artifacts: [battle-summary.json](validation/v5/battle-summary.json) · [b
 | `v5-rust` (`--auto --backend rust`, `v5_tuned`) | `10/10` bit-exact, `0` gain | **`19.994 dB`** | **`17.789 dB`** | `30/30` | `30/30` | **`28/30`** | **`PASS`** |
 | `v5-agent-proxy` (non-LLM STFT proxy via `rnext/tools`) | `10/10` bit-exact, `0` gain | `19.824 dB` | `17.286999 dB` | `30/30` | `30/30` | `26/30` | `exact_v4: true`, `rounded_17.287: false` |
 
-- **Honest disclosure on `v5-agent-proxy`:** the non-LLM proxy used naive STFT distance against the *clipped* input `x`, causing it to pick `v4_default` on 22/30 damaged tracks (`26/30` vs SS-PEW, vs `28/30` when `v5_tuned` is kept). Its holdout median (`17.286999 dB`) beats exact unrounded `v4-factory` (`17.286821 dB`) and misses the rounded `17.287` display constant by `9.0e-7 dB`. Per owner decision (2026-12-20), `sdr_gate_passed` gates on the exact unrounded `v4` median while preserving `rounded_floor_passed: false` and `ss_pew_release_decision_needed: ["v5-agent-proxy"]`.
+- **Honest disclosure on `v5-agent-proxy`:** the non-LLM proxy selects by `"minimum STFT L1/L2 over safe full declips"` (`spectrum.sum() / norm(spectrum)` computed from candidate `y` alone, with no reference or comparison against `x`, `research/v5_battle_benchmark.py:160-163`), causing it to pick `v4_default` on 22/30 damaged tracks (`26/30` vs SS-PEW, vs `28/30` when `v5_tuned` is kept). Its holdout median (`17.286999 dB`) beats exact unrounded `v4-factory` (`17.286821 dB`) and misses the rounded `17.287` display constant by `9.0e-7 dB`. Per owner decision (2026-12-20), `sdr_gate_passed` gates on the exact unrounded `v4` median while preserving `rounded_floor_passed: false` and `ss_pew_release_decision_needed: ["v5-agent-proxy"]`.
 - **Perceptual metric (`PEAQ`):** No verified open-source PEAQ/ViSQOL binary is installed on `cloud-worker`. `battle-summary.json` records `PEAQ: {"available": false, "fabricated": false}` alongside multi-scale spectral convergence, 50 ms envelope error, first-difference error, Log-Spectral Distance (LSD), 30-band RMS gap, and FFmpeg EBU R128.
 
 ## Stereo loudness-war / mixed / lossy benchmark (T7, UDN-1)
@@ -58,20 +58,21 @@ Source artifacts: [mixed-summary.json](validation/v5/mixed-summary.json) · [mix
 
 Sanitized receipt: [v5-live.json](validation/v5/v5-live.json)
 
-- **Preflight (`mr doctor`):** `ready: true`, `gdrive:` 32.99 TB total / 31.47 TB free, `colab: skipped (disabled)`, **`adb: skipped_no_device`** (no handset attached).
+- **Preflight (`mr doctor`, recorded in `v5-live.json`):** `ready: true`, `gdrive:` 32.99 TB total / 31.47 TB free, `colab: skipped (disabled)`, **`adb: skipped_no_device`** (no handset attached).
 - **Live Audio-QA spend (`gpt-6.3-astra`):** `3` requests, **`$0.030744` estimated** (`30_744` micro-USD), **`$0.223584` reserved** (`223_584` micro-USD, well within `$2.00` cap).
 - **Pilot A — Real album (`Red Line Chemistry - Tug of War (v5)`, `06 - Eyes to the Sky.flac`):**
   - Source measured `DR14 = 5.45`, `LUFS = -7.47`, `TP = +0.28 dBTP`, `crest = 10.82 dB`, `near_ceiling_density = 0.0017`.
-  - Under the frozen v5 `limited_evidence` predicate (`crest < 10.5` and `ncd >= 0.005`), it returned `limited_evidence = false` / `v5_preserve = true` (zero repairs). With authorized `allow_clean_trim=true`, shared attenuation brought delivery to **`-1.060 dBTP`**, embedded `1200×1200` cover and `1` synced lyric track, and **published + verified `7/7` files on Google Drive** at `gdrive:darkfactory-storage/music-restoration/Albums/Red Line Chemistry - Tug of War (v5)` (digest `3c41aaf346f2771de5bacef0e7b2d2db0bff917a95aae8ed135f6bd30a3f07c3`).
-- **Pilot B — Damaged recording (`a18_bassoon_sdr15`) via full v5-agent loop:**
+  - Under the frozen v5 `limited_evidence` predicate (`(dr14 is not None) and (dr14 < 7.0) and (crest_db < 10.5) and (near_ceiling_density >= 0.005)` in `rnext/tools/diagnosis.py:37`), it returned `limited_evidence = false` / `v5_preserve = true` (`processed: 0`, zero repairs, zero live Audio-QA calls). With authorized `allow_clean_trim=true`, shared attenuation brought delivery to **`-1.060 dBTP`**, embedded `1200×1200` cover and `1` synced lyric track, and **published + verified `7/7` files on Google Drive** (per-file MD5 + size inventory in `v5-live.json`, all `7/7` matching local `md5sum`) at `gdrive:darkfactory-storage/music-restoration/Albums/Red Line Chemistry - Tug of War (v5)` (digest `3c41aaf346f2771de5bacef0e7b2d2db0bff917a95aae8ed135f6bd30a3f07c3`).
+- **Pilot B — Damaged recording (`a18_bassoon_sdr15`, synthetic mono fixture from `data/declipping`) via full v5-agent loop:**
   - Live **3-way** `gpt-6.3-astra` (`v4_default` vs `v5_tuned`): `reported_winner = "tie"`, both `pass` with `0` defects → fail-closed `winner = "A"` (`$0.013256`, reserve `76_128`).
   - Live **2-way** full-track `gpt-6.3-astra` on `v5_tuned`: **`pass`, `accepted = true`** (`$0.007512`).
-  - Committed and verified `8/8` local release files (`max_tp_dbtp = -5.926 dBTP`, digest `511150b7f8e1fbf72ff7446dc347adf33ed43904e3f280f29e80b1e809f7c8a7`, `report.html` + blind ABX generated).
-- **Pilot C — Real rock A/B (`orig DR5.45` vs `v4 DR9.75 restored`):** live `gpt-6.3-astra` returned **`pass`, `defects: []`** (`$0.009976`, reserve `73_728`), noting comparable snare/guitar clarity and cymbal definition with no added swishing, metallic sheen, pumping, or clicks.
+  - Committed and verified `8/8` **local** release files (not published to Drive; `max_tp_dbtp = -5.926 dBTP`, digest `511150b7f8e1fbf72ff7446dc347adf33ed43904e3f280f29e80b1e809f7c8a7`, `report.html` + blind ABX assets `listening/001/{A,B,X}.wav` and `spectrum.png` generated for the owner Touch Gate).
+- **Pilot C — Real rock A/B (`orig DR5.45` vs `v4 DR9.75 restored`, listen-only):** live `gpt-6.3-astra` returned **`pass`, `defects: []`** (`$0.009976`, reserve `73_728`), noting comparable snare/guitar clarity and cymbal definition with no added swishing, metallic sheen, pumping, or clicks.
+- **UDN-2 / spec §4.7 disclosure:** Spec §4.7 asks for a single real album containing `>= 1` diagnosed damaged track that runs the agent iteration loop with live Audio-QA and publishes to Drive in one release. In this run, that criterion is **split across Pilots A/B/C rather than satisfied on one album** (`udn2_single_album_status: "unmet_split_across_pilots"` in `v5-live.json`): Pilot A verified real-album Drive delivery (`7/7` MD5) with `processed: 0`, Pilot B verified damaged-track live Audio-QA + local `8/8` release on a synthetic mono fixture, and Pilot C verified live Audio-QA on real rock excerpts. Running a single real damaged album end-to-end remains a follow-up / owner sign-off item (paired with the `v5.1` `limited_evidence` calibration below).
 
 ## Real-world follow-up for v5.1
 
-Pilot A revealed a concrete calibration finding on real loudness-war rock: `06 - Eyes to the Sky.flac` (`DR14 = 5.45`, `TP = +0.28 dBTP`) did **not** trip the frozen `limited_evidence` predicate because whole-track `crest_db = 10.82` slightly exceeded `10.5` and `near_ceiling_density = 0.0017` fell below `0.005` (dynamic intro/outro dilute whole-track averages). For `v5.1`, evaluate a windowed/active-passage `limited_evidence` calibration against real rock/metal releases plus dense-clean controls before changing the frozen v5 threshold.
+Pilot A revealed a concrete calibration finding on real loudness-war rock: `06 - Eyes to the Sky.flac` (`DR14 = 5.45`, `TP = +0.28 dBTP`) did **not** trip the frozen `limited_evidence` predicate (`(dr14 is not None) and (dr14 < 7.0) and (crest_db < 10.5) and (near_ceiling_density >= 0.005)`) because whole-track `crest_db = 10.82` slightly exceeded `10.5` and `near_ceiling_density = 0.0017` fell below `0.005` (dynamic intro/outro dilute whole-track averages). For `v5.1`, evaluate a windowed/active-passage `limited_evidence` calibration against real rock/metal releases plus dense-clean controls before changing the frozen v5 threshold.
 
 ## Reproduce
 

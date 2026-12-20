@@ -1,6 +1,6 @@
 # Music Restoration v5
 
-Agentic DSP restoration tools over unbreakable v4 safety rails: **Rust/PyO3** hot kernels (`20–24×` faster than Python on real stereo music), **`mr tools` JSON CLI + stdlib MCP stdio**, comparative **2-way/3-way native Audio-QA**, verified lossless delivery, and blind ABX reports. Keep `mr add-album --auto` for the deterministic baseline.
+Music Restoration prepares authorized lossless albums for listening by diagnosing clipping and DC bias, applying measured repairs without altering clean recordings, checking candidates with local meters and native Audio-QA, and delivering verified releases with blind ABX reports. **v5** wraps those validated v4 safety gates in agentic DSP tools: **Rust/PyO3** hot kernels (`20–24×` faster than Python on real stereo music), **`mr tools` JSON CLI + stdlib MCP stdio**, and comparative **2-way/3-way native Audio-QA**. Keep `mr add-album --auto` for the deterministic baseline.
 
 ```bash
 mr add-album "Artist - Album"          # v5 Rust backend (default)
@@ -16,8 +16,8 @@ This command uses configured intake and can send audio excerpts for paid review 
 
 - **`28/30` wins vs SS-PEW** on the public declipping corpus (`v5-rust`, median **+19.994 dB** all 30 / **+17.789 dB** holdout, vs v4 `25/30`, `19.364` / `17.287 dB`), with **`10/10` clean controls bit-exact**.
 - **`23.6×` (30 s) / `20.0×` (180 s) speedup** via `crates/mr-dsp` (Rust/PyO3) with byte-exact PCM SHA-256 parity against Python.
-- **4 composable DSP tools + isolated Colab plugin:** `declip`, `de_dc`, `transient_expand` (stereo-linked `tanh`-capped, `DR14 >= +2.09 dB` / `crest >= +2.17 dB` / `0` FP on mixed suite), and `hf_preview` (additive, separate tagged companion files with `MR_SYNTHESIZED_HF=1`).
-- **Live E2E pilot (2026-12-20):** `7/7` files published and verified on private Google Drive (`Red Line Chemistry - Tug of War (v5)`), plus `3` live `gpt-6.3-astra` Audio-QA calls (`$0.0307` estimated, `0 CU`, `ADB: skipped_no_device`). See [docs/MR_V5_CUTOVER.md](docs/MR_V5_CUTOVER.md), [v5 battle summary](docs/validation/v5/battle-summary.json), [v5 mixed summary](docs/validation/v5/mixed-summary.json), and [v5 live receipt](docs/validation/v5/v5-live.json).
+- **4 composable DSP tools + isolated Colab plugin:** `declip`, `de_dc`, `transient_expand` (stereo-linked `tanh`-capped; mixed suite minimum deltas: `DR14 +2.090 dB` [`2.089684 dB`], `crest +2.173 dB` [`2.173349 dB`], `0` FP on dense-clean controls), and `hf_preview` (additive, separate tagged companion files with `MR_SYNTHESIZED_HF=1`).
+- **Live E2E pilots (2026-12-20):** `7/7` MD5-verified files published on private Google Drive (`Red Line Chemistry - Tug of War (v5)`, `processed: 0`), plus `3` live `gpt-6.3-astra` Audio-QA calls across synthetic damaged Pilot B (local `8/8` + blind ABX) and real rock Pilot C (`$0.0307` estimated, `0 CU`, `ADB: skipped_no_device`). See [docs/MR_V5_CUTOVER.md](docs/MR_V5_CUTOVER.md), [v5 battle summary](docs/validation/v5/battle-summary.json), [v5 mixed summary](docs/validation/v5/mixed-summary.json), and [v5 live receipt](docs/validation/v5/v5-live.json) for full disclosures including the split UDN-2 status.
 
 ## Earlier v4 baseline
 
@@ -63,7 +63,7 @@ Offline mode uses local processing and a mock critic. It skips network and devic
 python -m research.v4_listening_demo --out out/stereo-studies
 ```
 
-## How an album moves through v4
+## How an album moves through the core pipeline (shared with v4)
 
 1. **Select a source.** The [album controller](rnext/album/pipeline.py) weighs provenance, clipping and usable dynamic range. It accepts mono or stereo integer lossless audio up to 24 bits at a common sample rate. Spectral screening can misclassify band-limited music.
 2. **Repair only diagnosed defects.** Clipping plateaus or persistent DC bias can trigger an edit. Low dynamic range alone cannot. The [CPU declipper](rnext/dsp/mastering.py) estimates damaged peaks at three time-frequency resolutions while holding reliable samples fixed during reconstruction.

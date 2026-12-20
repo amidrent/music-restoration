@@ -3,6 +3,20 @@
   "usd_cap_micro": 2000000,
   "colab_cu_spent": 0,
   "adb_status": "skipped_no_device",
+  "udn2_single_album_status": "unmet_split_across_pilots",
+  "udn2_disclosure": "Pilot A is the only real album published and verified on Google Drive (7/7 files, MD5-verified), and it recorded processed=0 / zero live Audio-QA calls because frozen limited_evidence returned false on DR14=5.45/TP=+0.28 dBTP rock. The damaged-track agent repair + live Audio-QA loop ran on Pilot B (a18_bassoon_sdr15, a synthetic mono fixture from data/declipping, committed locally 8/8 with blind ABX assets, not published to Drive). Pilot C is a listen-only live A/B on real rock excerpts. Therefore, spec section 4.7 / UDN-2's single-album criterion (>=1 real album with >=1 diagnosed damaged track, live Audio-QA, and Drive publish in one release) is split across Pilots A/B/C and remains an explicit follow-up / owner sign-off item.",
+  "preflight": {
+    "ready": true,
+    "openai_api_env": "ok (key readable, provider quota untested)",
+    "rclone_gdrive": {
+      "status": "ok",
+      "base": "gdrive:darkfactory-storage/music-restoration",
+      "total_bytes": 32985348833280,
+      "free_bytes": 31471157875840
+    },
+    "colab": "skipped (disabled)",
+    "adb": "unavailable (RuntimeError)"
+  },
   "pilot_a_real_album": {
     "album": "Red Line Chemistry - Tug of War (v5)",
     "track": "06 - Eyes to the Sky.flac",
@@ -25,10 +39,21 @@
     "drive_uri": "gdrive:darkfactory-storage/music-restoration/Albums/Red Line Chemistry - Tug of War (v5)",
     "delivery_digest": "3c41aaf346f2771de5bacef0e7b2d2db0bff917a95aae8ed135f6bd30a3f07c3",
     "verified_files": 7,
+    "drive_inventory": [
+      {"path": "001 - Eyes to the Sky.flac", "size_bytes": 64708467, "md5": "a9faf9e3a44c2b303cb29abf058eb9df", "local_md5_match": true},
+      {"path": "001 - Eyes to the Sky.lrc", "size_bytes": 1514, "md5": "6f586a185cb50992962daa0a5b253f0a", "local_md5_match": true},
+      {"path": "SHA256SUMS", "size_bytes": 510, "md5": "646d7c024635ebff075c7b95ff901da3", "local_md5_match": true},
+      {"path": "cover.jpg", "size_bytes": 205475, "md5": "5a68da8b1044ed0d06a38eb009ce3009", "local_md5_match": true},
+      {"path": "listening/001/spectrum.png", "size_bytes": 732825, "md5": "4e62119e270cfe26690a42beb005bcde", "local_md5_match": true},
+      {"path": "report.html", "size_bytes": 1258588, "md5": "33eea1281581717a3e290749f67b43ba", "local_md5_match": true},
+      {"path": "report.json", "size_bytes": 4136, "md5": "2f5c7455ca87cf7190df48470f5a36e0", "local_md5_match": true}
+    ],
     "finding": "Frozen limited_evidence returned false on DR14=5.45/TP=+0.28 dBTP rock track (crest=10.82>=10.5, ncd=0.0017<0.005); allow_clean_trim attenuated cleanly to -1.06 dBTP and published + verified 7/7 files on Google Drive."
   },
   "pilot_b_damaged_live_qa": {
     "track": "a18_bassoon_sdr15",
+    "fixture_kind": "synthetic_mono_from_data_declipping",
+    "published_to_drive": false,
     "source_sha256": "ad81dd0f830572f12f76291ff4a43810f6197d24174b20a6867683b51eb15950",
     "v4_candidate_sha256": "358473f475e5342cf9945dd96aadf26b5594637f4ddbcd519737d5c1b6b3f923",
     "v5_candidate_sha256": "4f9f5f72014bdca66e27cfef65bde12d8ac9d3526e6ba77c90dd44fa165468e6",
@@ -123,7 +148,14 @@
       "max_tp_dbtp": -5.925576801459603,
       "verified_files": 8,
       "local_digest": "511150b7f8e1fbf72ff7446dc347adf33ed43904e3f280f29e80b1e809f7c8a7",
-      "blind_report_present": true
+      "blind_report_present": true,
+      "blind_abx_artifacts": [
+        "report.html",
+        "listening/001/A.wav",
+        "listening/001/B.wav",
+        "listening/001/X.wav",
+        "listening/001/spectrum.png"
+      ]
     }
   },
   "pilot_c_real_rock_ab": {
