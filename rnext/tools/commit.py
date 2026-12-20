@@ -117,8 +117,6 @@ def _safety(job, track, x, y, sr, profile, candidate):
         if raw is not None and candidate['output_gain_db']:
             gain = 10**(candidate['output_gain_db'] / 20)
             degraded = np.rint(x.astype(np.float64) * gain / quality.LSB) * quality.LSB
-            quality._edge_envelope(degraded, x, sr, track != job.tracks[0], track != job.tracks[-1], strict=True)
-            degraded = np.rint(degraded / quality.LSB) * quality.LSB
         stereo = stereo_safety.evaluate_stereo_safety(reference, degraded, y, sr, mask=mask,
                                                       raw_candidate=raw, is_defect=True)
         # Global DC/envelope edits have no "unchanged outside clip mask" region.
@@ -162,7 +160,8 @@ def _track(state: ToolState, job: Job, track: Track, entry: dict, trials: list[d
             reasons = {'declip': f"{clip['supported_masked']} supported clipped samples",
                        'de_dc': 'persistent DC offset', 'transient_expand': 'verified limiting'}
             rationale = '; '.join(reasons[s['tool']] for s in steps if s['tool'] != 'identity')
-            verdict = {**verdict, 'pcm_sha256': quality.pcm_sha256(y)}
+            verdict = {**verdict, 'pcm_sha256': quality.pcm_sha256(y),
+                       'output_gain_db': float(candidate['output_gain_db'])}
             proposal = {'status': 'processed_candidate', 'candidate_sha256': candidate['sha256'],
                         'output_gain_db': candidate['output_gain_db'], 'metrics': metrics}
     trace = {'recipe_candidate_id': key, 'steps': steps, 'rationale': rationale,
@@ -187,7 +186,7 @@ def _headroom(job, tracks):
     if job.allow_clean_trim and all(t['approved'] is None for t in tracks):
         # An authorized uniform trim is possible only if it cannot invalidate a listen.
         # Mixed albums must come back with a freshly rendered and reviewed plan.
-        with use_backend('rust'):
+        with use_backend(job.backend):
             try:
                 plan = quality.plan_album(tracks, allow_clean_trim=True)
             except ValueError as exc:

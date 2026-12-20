@@ -351,3 +351,46 @@ def test_backend_rejects_invalid_schedule_and_incomplete_extension(monkeypatch):
     monkeypatch.delattr(native, 'transient_expand')
     with pytest.raises(RuntimeError, match='not built'):
         rust_backend.get_backend()
+
+
+def test_commit_accounts_for_candidate_headroom_gain_single_and_multitrack(tmp_path):
+    t = np.arange(2 * SR) / SR
+    sine = .95 * np.sin(2 * np.pi * 100 * t)
+    loud_dc_1 = np.column_stack([sine, sine]) + .04
+    # Single track: baked output_gain_db (~ -0.61 dB) must NOT trip dynamic_arc.
+    (tmp_path / 'single').mkdir()
+    single = Album(tmp_path / 'single', loud_dc_1)
+    c1 = single.render('de_dc')
+    assert c1['output_gain_db'] < -.4 and single.listen(c1)['accepted']
+    res1 = single.call('commit_album', plan=[_entry(c1['candidate_id'])])
+    assert res1['processed'] == 1 and res1['max_tp_dbtp'] <= -1.
+    t1, = json.loads(Path(res1['report_json']).read_text())['tracks']
+    assert abs(t1['qc']['loudness_change_lu']) < .25
+
+    # Multi-track stereo: two loud de_dc tracks with the same headroom gain must
+    # pass _prepare_joins and verify_boundaries without jumping back to unity.
+    loud_dc_2 = np.column_stack([np.roll(sine, 0), np.roll(sine, 0)]) + .04
+    (tmp_path / 'pair').mkdir()
+    pair = Album(tmp_path / 'pair', loud_dc_1, loud_dc_2)
+    p1 = pair.render('de_dc', track='001')
+    p2 = pair.render('de_dc', track='002')
+    assert p1['output_gain_db'] < -.4 and p2['output_gain_db'] < -.4
+    assert pair.listen(p1)['accepted'] and pair.listen(p2)['accepted']
+    res2 = pair.call('commit_album', plan=[_entry(p1['candidate_id'], '001'), _entry(p2['candidate_id'], '002')])
+    assert res2['processed'] == 2 and res2['max_tp_dbtp'] <= -1.
+    rep2 = json.loads(Path(res2['report_json']).read_text())
+    assert rep2['boundaries'][0]['edge_error'] <= quality.LSB
+    assert rep2['boundaries'][0]['tp_dbtp'] <= -1.
+
+
+def test_prepare_joins_scales_source_edges_to_candidate_gain(tmp_path):
+    t = np.arange(SR) / SR
+    src = np.column_stack([.95 * np.sin(2 * np.pi * 100 * t), .95 * np.sin(2 * np.pi * 100 * t)]) + .04
+    a = Album(tmp_path, src, src)
+    c = a.render('de_dc', track='001')
+    assert c['output_gain_db'] < -.4
+    y, _ = decode(c['path'])
+    scale = 10**(c['output_gain_db'] / 20)
+    assert np.max(abs(y[:16])) < .98 * scale + .05
+    # Verify edges stay near candidate gain rather than jumping to unity source.
+    assert np.max(abs(y[:16])) < np.max(abs(src[:16])) - .02

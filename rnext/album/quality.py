@@ -380,14 +380,16 @@ def verify(path, delivered, diagnosis, decision, candidate, plan):
     tp = max(meters.values())
     if not np.isfinite(tp) or tp > CEILING or abs(actual).max() >= 1:
         raise SafetyError(f"decoded true peak exceeds ceiling: tp_dbtp={tp:.6f}, limit={CEILING}")
-    issues, metrics = _limits(source, actual / gain, sr, diagnosis,
+    gain_db = float(plan["gain_db"]) + (float(decision.get("output_gain_db", 0.)) if (exact and changed) else 0.)
+    gain_scale = 10**(gain_db / 20)
+    issues, metrics = _limits(source, actual / gain_scale, sr, diagnosis,
                               preserve_gain=changed and plan.get("preserve_gain", False))
     if issues:
         raise SafetyError(f"encoded QC failed {issues}: {metrics}")
     level, before = integrated_lufs(actual, sr), diagnosis["lufs_i"]
     if before is not None and level is None:
         raise SafetyError("encoded audio fell below the loudness gate")
-    shift = level - before - plan["gain_db"] if before is not None else metrics["change_lu"]
+    shift = level - before - gain_db if before is not None else metrics["change_lu"]
     dynamics = dynamics_metrics(actual, sr)
     if not np.isfinite(dynamics["dr"]):
         dynamics["dr"] = None
@@ -406,21 +408,27 @@ def verify_boundaries(tracks, paths, plan):
     for item, path in zip(tracks, paths, strict=True):
         src, _ = decode(item["source"])
         dst, rate = decode(path)
+        qa = item.get("qa")
+        qa_data = qa.data if qa is not None else {}
+        item_gain_db = float(plan["gain_db"]) + (
+            float(qa_data.get("output_gain_db", 0.)) if (strict and qa_data.get("accepted")) else 0.)
+        item_gain = 10**(item_gain_db / 20)
         fmt = (rate, dst.shape[1])
         if previous:
-            before, source_tail, output_tail = previous
+            before, source_tail, output_tail, prev_gain = previous
             if before != fmt:
                 raise SafetyError("gapless delivery requires a common sample rate and channel count")
             original = src[0] - source_tail[-1]
             emitted = dst[0] - output_tail[-1]
-            change = float(np.max(abs(emitted - gain*original)))
+            expected_step = item_gain * src[0] - prev_gain * source_tail[-1]
+            change = float(np.max(abs(emitted - expected_step)))
             tp = edge_peak(output_tail[-256:], _edge(dst, True))
             # Reject changed derivatives across the 16 protected samples on each
             # side as well as at the join. A single bad sample can hide behind
             # an otherwise identical crossing step.
-            original_join = np.concatenate((source_tail[-16:], src[:16]))
+            expected_join = np.concatenate((prev_gain * source_tail[-16:], item_gain * src[:16]))
             delivered_join = np.concatenate((output_tail[-16:], dst[:16]))
-            residual = delivered_join - gain * original_join
+            residual = delivered_join - expected_join
             slope_error = float(np.max(abs(np.diff(residual, axis=0)), initial=0.))
             curvature_error = float(np.max(abs(np.diff(residual, n=2, axis=0)), initial=0.))
             click = change > 3*LSB or slope_error > 3*LSB or curvature_error > 5*LSB
@@ -430,11 +438,12 @@ def verify_boundaries(tracks, paths, plan):
                 extra["edge_error"] = edge_error
                 if fmt[1] == 2:
                     window = round(.025 * rate)
-                    seam = evaluate_gapless_boundary(source_tail, src[:window], output_tail, dst[:window], rate)
+                    seam = evaluate_gapless_boundary(prev_gain * source_tail, item_gain * src[:window],
+                                                     output_tail, dst[:window], rate)
                     if not seam["passed"]:
                         raise SafetyError(f"boundary before {item['id']}: {seam['violations']}")
                     extra["stereo"] = seam
-            if click or not np.isfinite(tp) or tp > CEILING or (strict and edge_error > (0. if gain == 1 else LSB)):
+            if click or not np.isfinite(tp) or tp > CEILING or (strict and edge_error > (0. if (gain == 1 and prev_gain == 1 and item_gain == 1) else LSB)):
                 raise SafetyError(f"boundary gate failed before {item['id']}: {change=}, {slope_error=}, "
                                   f"{curvature_error=}, {edge_error=}, tp_dbtp={tp}")
             boundaries.append({**extra, "before": item["id"], "derivative_error": change, "tp_dbtp": tp,
@@ -443,5 +452,5 @@ def verify_boundaries(tracks, paths, plan):
                                "source_step": float(np.max(abs(original))),
                                "delivered_step": float(np.max(abs(emitted)))})
         tail = max(256, round(.025 * rate)) if strict else 256
-        previous = (fmt, src[-tail:].astype(np.float64), dst[-tail:].astype(np.float64))
+        previous = (fmt, src[-tail:].astype(np.float64), dst[-tail:].astype(np.float64), item_gain)
     return boundaries

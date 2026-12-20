@@ -14,6 +14,7 @@ from rnext.album import critic, delivery, quality, sources
 from rnext.album.pcm import decode, write_flac24
 from rnext.album.store import exclusive, fingerprint
 from rnext.cloud.metrics import sha256_file
+from rnext.dsp import mastering
 from rnext.dsp.multiband_expand import ANCHOR_DB
 from rnext.dsp.rust_backend import use_backend
 from rnext.tools import diagnosis, render, schema
@@ -121,11 +122,15 @@ def _prepare_joins(job, track, row):
         raise ToolError('PCM_MISMATCH', 'unaligned full candidate')
     left, right = track != job.tracks[0], track != job.tracks[-1]
     edge = sr // 200
-    if ((not left or np.array_equal(x[:edge], y[:edge]))
-            and (not right or np.array_equal(x[-edge:], y[-edge:]))):
+    scaled = x * 10**(float(row.get('output_gain_db', 0.)) / 20)
+    if ((not left or np.array_equal(scaled[:edge], y[:edge]))
+            and (not right or np.array_equal(scaled[-edge:], y[-edge:]))):
         return
     y = y.astype(np.float64)
-    quality._edge_envelope(y, x, sr, left, right, strict=True)
+    quality._edge_envelope(y, scaled, sr, left, right, strict=True)
+    extra_gain = min(0., mastering.DELIVERY_TARGET - diagnosis.peak_dbfs(y, sr))
+    if extra_gain < 0.:
+        y *= 10**(extra_gain / 20)
     with TemporaryDirectory(dir=target.parent) as tmp:
         stage = Path(tmp) / target.name
         write_flac24(stage, y, sr)
@@ -135,6 +140,7 @@ def _prepare_joins(job, track, row):
             raise ToolError('SAFETY_RAIL_FAILED', f"spectral_drift_db={metrics['spectral_drift_db']}")
         stage.replace(target)
     row.update(no_op=no_op, metrics=metrics, sha256=sha256_file(target),
+               output_gain_db=float(row.get('output_gain_db', 0.)) + extra_gain,
                wall_s=row['wall_s'] + time.monotonic() - start)
 
 
