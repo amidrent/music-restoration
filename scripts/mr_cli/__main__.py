@@ -20,9 +20,24 @@ def _micro(value):
         raise argparse.ArgumentTypeError("use a nonnegative amount with at most six decimal places") from exc
 
 
+class _Parser(argparse.ArgumentParser):
+    tool_errors = False
+
+    def error(self, message):
+        if self.tool_errors or self.prog in ("mr tools", "mr tools-mcp"):
+            self.exit(2, json.dumps({"error": {"code": "INVALID_ARGUMENT", "message": message}}) + "\n")
+        super().error(message)
+
+
 def _parser():
-    parser = argparse.ArgumentParser(prog="mr", description=__doc__)
+    parser = _Parser(prog="mr", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    tools = sub.add_parser("tools", help="call a job-scoped mastering tool")
+    tools.add_argument("tool_name")
+    tools.add_argument("--input-json", required=True, metavar="PATH|-", help="JSON arguments, or - for stdin")
+    mcp = sub.add_parser("tools-mcp", help="serve mastering tools over MCP stdio")
+    for cmd in (tools, mcp):
+        cmd.add_argument("--work-dir", type=Path, required=True, help="private job state directory")
     doctor = sub.add_parser("doctor", help="check dependencies and authorizations without spending")
     add = sub.add_parser("add-album", help="discover, restore, check, tag and publish one album")
     add.add_argument("album", help="'Artist - Album' or an existing album directory")
@@ -33,6 +48,7 @@ def _parser():
     add.add_argument("--phone", nargs="?", const="", metavar="SERIAL", help="also verify and scan via ADB")
     add.add_argument("--qa-budget-usd", type=_micro, default=2_000_000, metavar="USD",
                      help="per-job native listening cap in USD, maximum and default 2")
+    add.add_argument("--enable-colab", action="store_true", help="opt in to the optional Colab plugin")
     add.add_argument("--colab-cu", type=_micro, default=0, metavar="CU",
                      help="allow one T4 session with a 4 to 10 CU cap, default CPU only")
     add.add_argument("--backend", choices=("rust", "python"), default="rust",
@@ -64,6 +80,7 @@ def _parser():
 def _request(args):
     from rnext.album.delivery import component
     from rnext.album.pipeline import Request
+    from rnext.plugins.colab import ColabPlugin
 
     name = args.album.strip()
     if not name:
@@ -74,12 +91,13 @@ def _request(args):
     roots = tuple(str(p.expanduser().absolute()) for p in (args.source or []))
     library = None if roots else str((args.library or preflight.library_root("inbox")).expanduser().absolute())
     dest = (args.out or preflight.library_root("restored") / component(name)).expanduser().absolute()
-    if args.colab_cu and args.colab_cu < 4_000_000:
-        raise ValueError("Colab requires a cap of at least 4 CU including shutdown reserve")
+    if (args.enable_colab or args.colab_cu) and not ColabPlugin(args.enable_colab, args.colab_cu).enabled:
+        raise ValueError("Colab requires --enable-colab and a --colab-cu cap of 4 to 10 CU")
     return Request(name, str(dest), sources=roots, library=library, offline=args.offline,
                    tracker=args.tracker, drive=not (args.offline or args.no_drive), phone=args.phone,
                    usd_micro=0 if args.offline else args.qa_budget_usd, cu_micro=args.colab_cu,
                    extended_declip=args.extended_declip, backend=args.backend, auto=args.auto,
+                   enable_colab=args.enable_colab,
                    allow_clean_trim=args.allow_clean_trim, require_metadata=args.require_metadata)
 
 
@@ -107,8 +125,32 @@ def _run(args):
         return process(state, request, progress=progress, retry_failed=args.command == "resume")
 
 
+def _tools(args):
+    from contextlib import redirect_stdout
+    from rnext.album.store import canonical, strict_json
+    from rnext.tools import handlers
+
+    try:
+        if args.command == "tools-mcp":
+            from rnext.tools.mcp import serve
+            return serve(args.work_dir)
+        raw = sys.stdin.read() if args.input_json == "-" else Path(args.input_json).read_text(encoding="utf-8")
+        with redirect_stdout(sys.stderr):
+            result = handlers.call_tool(args.tool_name, strict_json(raw), args.work_dir)
+        print(canonical(result))
+        return 0
+    except Exception as exc:
+        print(canonical(handlers.error_payload(exc)), file=sys.stderr)
+        return 1
+
+
 def main(argv=None):
-    args = _parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    parser = _parser()
+    parser.tool_errors = bool(argv and argv[0] in ("tools", "tools-mcp"))
+    args = parser.parse_args(argv)
+    if args.command in ("tools", "tools-mcp"):
+        return _tools(args)
     try:
         result = _run(args)
     except KeyboardInterrupt:

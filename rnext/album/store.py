@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,23 @@ STAGES = ("discover_and_rank_editions", "forensic_diagnose_per_track", "tune_and
 def canonical(obj) -> str:
     """Return deterministic, strict JSON suitable for both cache keys and manifests."""
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
+def strict_json(raw: str):
+    """Reject ambiguous settings and verdicts instead of keeping only the last duplicate key."""
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate JSON member")
+        return fields
+
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite JSON number")
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
 
 
 def fingerprint(obj) -> str:
