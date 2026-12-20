@@ -1,0 +1,154 @@
+{
+  "date_utc": "2026-12-20",
+  "usd_cap_micro": 2000000,
+  "colab_cu_spent": 0,
+  "adb_status": "skipped_no_device",
+  "pilot_a_real_album": {
+    "album": "Red Line Chemistry - Tug of War (v5)",
+    "track": "06 - Eyes to the Sky.flac",
+    "source_dr14": 5.45083517073911,
+    "source_lufs_i": -7.46746689873931,
+    "source_tp_dbfs": 0.28344263056101116,
+    "crest_db": 10.81992594670182,
+    "near_ceiling_density": 0.00169883163076954,
+    "limited_evidence": false,
+    "v5_preserve": true,
+    "processed": 0,
+    "album_gain_db": -1.3434427825857866,
+    "max_tp_dbtp": -1.059999866114583,
+    "cover": {
+      "width": 1200,
+      "height": 1200,
+      "source": "sidecar"
+    },
+    "synced_lyrics_count": 1,
+    "drive_uri": "gdrive:darkfactory-storage/music-restoration/Albums/Red Line Chemistry - Tug of War (v5)",
+    "delivery_digest": "3c41aaf346f2771de5bacef0e7b2d2db0bff917a95aae8ed135f6bd30a3f07c3",
+    "verified_files": 7,
+    "finding": "Frozen limited_evidence returned false on DR14=5.45/TP=+0.28 dBTP rock track (crest=10.82>=10.5, ncd=0.0017<0.005); allow_clean_trim attenuated cleanly to -1.06 dBTP and published + verified 7/7 files on Google Drive."
+  },
+  "pilot_b_damaged_live_qa": {
+    "track": "a18_bassoon_sdr15",
+    "source_sha256": "ad81dd0f830572f12f76291ff4a43810f6197d24174b20a6867683b51eb15950",
+    "v4_candidate_sha256": "358473f475e5342cf9945dd96aadf26b5594637f4ddbcd519737d5c1b6b3f923",
+    "v5_candidate_sha256": "4f9f5f72014bdca66e27cfef65bde12d8ac9d3526e6ba77c90dd44fa165468e6",
+    "v4_wall_s": 8.587663543003146,
+    "v5_wall_s": 7.757849650995922,
+    "v5_output_gain_db": 0.0,
+    "v5_repair_level_match_db": -0.8811421760847438,
+    "compare_3way": {
+      "accepted": false,
+      "candidates": [
+        {
+          "defects": [],
+          "evidence": "0.0\u20131.2 s: opening brass attack and sustained tone remain intact. 1.2\u20135.5 s: rapid note articulations retain their definition. 5.5\u20136.35 s: ending and decay sound clean, with no new audible artifacts.",
+          "id": "B",
+          "verdict": "pass"
+        },
+        {
+          "defects": [],
+          "evidence": "0.0\u20131.2 s: opening tone retains its attack and texture. 1.2\u20135.5 s: fast brass passages remain distinct without audible breakup or pumping. 5.5\u20136.35 s: final note and tail remain natural.",
+          "id": "C",
+          "verdict": "pass"
+        }
+      ],
+      "excerpt": {
+        "a_sha256": "961478f84d8006047c6e8dc957c5bf7eff1ff30e6415ecf46b8eacf17e590d0e",
+        "b_sha256": "afad093d1c356354df41e1ea8802612e8fe54cc64e109f89dc4881cece01225e",
+        "c_sha256": "4b31dabc4c73432581aae92cb75f9a429efee5b9aeabc8a7deb7f66cbb8ac910",
+        "channels": 1,
+        "levels_db": [
+          -19.99994368742802,
+          -20.000000885150147,
+          -20.000001643922932
+        ],
+        "rate": 44100,
+        "seconds": 6.349546485260771,
+        "start_seconds": 0.0
+      },
+      "excerpt_window": {
+        "end_sample": 280015,
+        "start_sample": 0
+      },
+      "is_evidence": true,
+      "model": "gpt-6.3-astra",
+      "reported_winner": "tie",
+      "request_sha256": "a381e73577d0003fb1f007da881cd3c63cea554c7741514e43f75bfa6f0d1e8e",
+      "reservation_usd_micro": 76128,
+      "status": "native",
+      "summary": "A, B and C sound effectively equivalent in cleanliness. Neither restoration introduces clearly audible degradation, and there is no compelling audible advantage to distinguish a winner.",
+      "usage": {
+        "input_tokens": 662,
+        "output_tokens": 199
+      },
+      "usd_micro": 13256,
+      "winner": "A"
+    },
+    "compare_2way_full": {
+      "accepted": true,
+      "defects": [],
+      "evidence": "The low opening note (0\u20130.8 s), rapid brass articulations (1\u20135.5 s), and final sustained note and decay (5.5\u20136.3 s) sound comparably clean. No apparent new smearing, metallic edge, pumping, or clicks in B.",
+      "excerpt": {
+        "a_sha256": "961478f84d8006047c6e8dc957c5bf7eff1ff30e6415ecf46b8eacf17e590d0e",
+        "b_sha256": "4b31dabc4c73432581aae92cb75f9a429efee5b9aeabc8a7deb7f66cbb8ac910",
+        "channels": 1,
+        "levels_db": [
+          -19.99994368742802,
+          -20.000001643922932
+        ],
+        "rate": 44100,
+        "seconds": 6.349546485260771,
+        "start_seconds": 0.0
+      },
+      "excerpt_window": {
+        "end_sample": 280015,
+        "start_sample": 0
+      },
+      "is_evidence": true,
+      "model": "gpt-6.3-astra",
+      "request_sha256": "73e8ee0750115032e864476e1647d7a904dd77f7b4608da78f6ad8db5d3c36af",
+      "reservation_usd_micro": 73728,
+      "status": "native",
+      "usage": {
+        "input_tokens": 514,
+        "output_tokens": 85
+      },
+      "usd_micro": 7512,
+      "verdict": "pass"
+    },
+    "selected_recipe_kind": "v5_tuned",
+    "commit": {
+      "processed": 1,
+      "album_gain_db": 0.0,
+      "max_tp_dbtp": -5.925576801459603,
+      "verified_files": 8,
+      "local_digest": "511150b7f8e1fbf72ff7446dc347adf33ed43904e3f280f29e80b1e809f7c8a7",
+      "blind_report_present": true
+    }
+  },
+  "pilot_c_real_rock_ab": {
+    "track": "Red Line Chemistry - 06 - Eyes to the Sky (orig DR5.45 vs v4 DR9.75 restored)",
+    "critic": {
+      "accepted": true,
+      "defects": [],
+      "evidence": "The snare attacks and guitar tails at 2\u201311 s sound comparably clear in both. The brighter cymbal and guitar build at 12\u201315 s retains its definition and width in B, with no apparent added swishing, metallic sheen, pumping or clicks.",
+      "model": "gpt-6.3-astra",
+      "request_sha256": "38ca2fb5fc95e683b2e228a946ac67d2c8a991088f2b6f936d06dbe2b9cf2b79",
+      "reservation_usd_micro": 73728,
+      "status": "native",
+      "usage": {
+        "input_tokens": 852,
+        "output_tokens": 79
+      },
+      "usd_micro": 9976,
+      "verdict": "pass"
+    }
+  },
+  "live_qa_summary": {
+    "model": "gpt-6.3-astra",
+    "requests": 3,
+    "estimated_usd_micro": 30744,
+    "reserved_usd_micro": 223584,
+    "within_2usd_cap": true
+  }
+}

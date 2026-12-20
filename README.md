@@ -1,16 +1,25 @@
-# Music Restoration v4
+# Music Restoration v5
 
-Restore clipped peaks in lossless albums, preserve clean tracks and verify the audio that listeners actually receive. One command ranks editions, repairs diagnosed defects, checks the decoded FLACs and publishes a tagged release with a listening report.
+Agentic DSP restoration tools over unbreakable v4 safety rails: **Rust/PyO3** hot kernels (`20–24×` faster than Python on real stereo music), **`mr tools` JSON CLI + stdlib MCP stdio**, comparative **2-way/3-way native Audio-QA**, verified lossless delivery, and blind ABX reports. Keep `mr add-album --auto` for the deterministic baseline.
 
 ```bash
-mr add-album "Artist - Album"
+mr add-album "Artist - Album"          # v5 Rust backend (default)
+mr add-album "Artist - Album" --auto   # deterministic regression baseline
+mr tools-mcp --work-dir ./state        # agentic MCP stdio server (1 MiB bounded frames)
 ```
 
 This command uses configured intake and can send audio excerpts for paid review and publish to private Drive. [Start offline](#start-offline) to keep everything local.
 
 ![Source selection, DSP repair, local checks and native Audio-QA, a resumable veto gate, blind ABX report and verified release](docs/assets/restoration-v4-pipeline.svg)
 
-## What v4 changed
+## What v5 changed
+
+- **`28/30` wins vs SS-PEW** on the public declipping corpus (`v5-rust`, median **+19.994 dB** all 30 / **+17.789 dB** holdout, vs v4 `25/30`, `19.364` / `17.287 dB`), with **`10/10` clean controls bit-exact**.
+- **`23.6×` (30 s) / `20.0×` (180 s) speedup** via `crates/mr-dsp` (Rust/PyO3) with byte-exact PCM SHA-256 parity against Python.
+- **4 composable DSP tools + isolated Colab plugin:** `declip`, `de_dc`, `transient_expand` (stereo-linked `tanh`-capped, `DR14 >= +2.09 dB` / `crest >= +2.17 dB` / `0` FP on mixed suite), and `hf_preview` (additive, separate tagged companion files with `MR_SYNTHESIZED_HF=1`).
+- **Live E2E pilot (2026-12-20):** `7/7` files published and verified on private Google Drive (`Red Line Chemistry - Tug of War (v5)`), plus `3` live `gpt-6.3-astra` Audio-QA calls (`$0.0307` estimated, `0 CU`, `ADB: skipped_no_device`). See [docs/MR_V5_CUTOVER.md](docs/MR_V5_CUTOVER.md), [v5 battle summary](docs/validation/v5/battle-summary.json), [v5 mixed summary](docs/validation/v5/mixed-summary.json), and [v5 live receipt](docs/validation/v5/v5-live.json).
+
+## Earlier v4 baseline
 
 **+9.7 dB over the previous baseline** on seven clipped recordings at 15 dB input SDR. **10/10 clean controls** kept every decoded sample, with zero repairs and zero album gain. Tags and container bytes can change.
 
