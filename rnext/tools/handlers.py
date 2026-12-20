@@ -5,13 +5,19 @@ from dataclasses import asdict
 import math
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
+import time
 
-from rnext.album import critic, delivery, sources
-from rnext.album.pcm import decode
-from rnext.album.store import fingerprint
+import numpy as np
+
+from rnext.album import critic, delivery, quality, sources
+from rnext.album.pcm import decode, write_flac24
+from rnext.album.store import exclusive, fingerprint
 from rnext.cloud.metrics import sha256_file
+from rnext.dsp.multiband_expand import ANCHOR_DB
 from rnext.dsp.rust_backend import use_backend
 from rnext.tools import diagnosis, render, schema
+from rnext.tools.commit import commit_album
 from rnext.tools.manifest import Job, ToolError, ToolState, Track, safe_path, work_root
 
 
@@ -103,6 +109,35 @@ def _source(state: ToolState, job: Job, track: Track, excerpt_id: str | None) ->
     return asdict(track)
 
 
+def _prepare_joins(job, track, row):
+    """Finish the full render *before* registering its hash or allowing a listen."""
+    if len(job.tracks) == 1 or row['no_op'] or row.get('is_generative_preview'):
+        return
+    start = time.monotonic()
+    target = job.verify(row['path'], row['sha256'], scratch=True)
+    x, sr = decode(job.verify(track.path, track.sha256))
+    y, rate = decode(target)
+    if x.shape != y.shape or rate != sr:
+        raise ToolError('PCM_MISMATCH', 'unaligned full candidate')
+    left, right = track != job.tracks[0], track != job.tracks[-1]
+    edge = sr // 200
+    if ((not left or np.array_equal(x[:edge], y[:edge]))
+            and (not right or np.array_equal(x[-edge:], y[-edge:]))):
+        return
+    y = y.astype(np.float64)
+    quality._edge_envelope(y, x, sr, left, right, strict=True)
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        stage = Path(tmp) / target.name
+        write_flac24(stage, y, sr)
+        no_op, metrics = render._measure(stage, x, sr)
+        if (any(s['tool'] == 'transient_expand' for s in row['steps'])
+                and metrics['spectral_drift_db'] > ANCHOR_DB):
+            raise ToolError('SAFETY_RAIL_FAILED', f"spectral_drift_db={metrics['spectral_drift_db']}")
+        stage.replace(target)
+    row.update(no_op=no_op, metrics=metrics, sha256=sha256_file(target),
+               wall_s=row['wall_s'] + time.monotonic() - start)
+
+
 def render_candidate(state: ToolState, job: Job, *, track_id: str, scope: str,
                      steps: list[dict], excerpt_id: str | None = None) -> dict:
     """Render 1–3 ordered steps or one isolated hf_preview. Supply excerpt_id only for excerpt scope."""
@@ -111,6 +146,8 @@ def render_candidate(state: ToolState, job: Job, *, track_id: str, scope: str,
     track = job.track(track_id)
     result = render.render(job, track, _source(state, job, track, excerpt_id), steps)
     if not result.get('bypassed'):
+        if scope == 'full':
+            _prepare_joins(job, track, result)
         state.save_artifact(job, 'candidate', result)
     return result
 
@@ -167,7 +204,9 @@ def compare_candidates(state: ToolState, job: Job, *, track_id: str, candidates:
     result = {'status': 'offline_mock' if job.offline else 'metrics_only', 'is_evidence': False,
               'accepted': False, 'usd_micro': 0}
     if listen:
-        result = _listen(state, job, track, source, rows)
+        # A new veto or an unsettled reservation must not race publication.
+        with exclusive(job.output('commit.lock')):
+            result = _listen(state, job, track, source, rows)
     return {'source_sha256': source['sha256'], 'scope': scope, 'comparisons': metrics, **result}
 
 
@@ -179,8 +218,16 @@ def colab_tool(state: ToolState, job: Job) -> dict:
     return {'status': 'offline_mock' if job.offline else colab.probe(), 'cu_micro': 0}
 
 
+schema.SCHEMAS['commit_album'] = schema._object({
+    **schema._JOB, 'publish': {'type': 'boolean', 'default': True},
+    'plan': {'type': 'array', 'minItems': 1, 'items': schema._object({
+        'track_id': schema._STRING,
+        'recipe_candidate_id': {**schema._STRING, 'description': 'Full reviewed candidate ID or literal identity'},
+        'preview_candidate_id': schema._STRING}, 'track_id', 'recipe_candidate_id')},
+}, 'job_id', 'plan')
+
 _HANDLERS = {fn.__name__: fn for fn in (init_job, analyze_track, analyze_album, extract_excerpt,
-                                        render_candidate, compare_candidates, colab_tool)}
+                                        render_candidate, compare_candidates, colab_tool, commit_album)}
 
 
 def list_tools(work_dir: Path, job_id: str | None = None) -> list[dict]:

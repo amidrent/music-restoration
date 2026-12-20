@@ -1,6 +1,7 @@
 """Forensic triage, bounded wet mix, decoded-output and inter-track safety checks."""
 from __future__ import annotations
 
+import hashlib
 import subprocess
 
 import numpy as np
@@ -16,10 +17,19 @@ from rnext.dsp.mastering import (
     CEILING, DEFAULT_ITERATIONS, DELIVERY_TARGET, multiscale_declip, propose, supported_peaks,
 )
 from rnext.dsp.neural import validation_clip, validation_errors
-from rnext.dsp.stereo_safety import stereo_lr_correlation
+from rnext.dsp.stereo_safety import evaluate_gapless_boundary, stereo_lr_correlation
 
 MAX_ARC_LU = .5
 LSB = 1 / 8388608
+
+
+class SafetyError(ValueError):
+    """A decoded master or seam failed a non-negotiable delivery gate."""
+
+
+def pcm_sha256(x):
+    """Hash interleaved little-endian float32, exact for all supported integer PCM."""
+    return hashlib.sha256(np.ascontiguousarray(x, dtype='<f4')).hexdigest()
 
 
 def correlation(x):
@@ -108,9 +118,12 @@ def read_mask(diagnosis, x):
     return np.unpackbits(bits, count=x.size).astype(bool).reshape(x.shape)
 
 
-def _edge_envelope(y, source, sr, left, right):
+def _edge_envelope(y, source, sr, left, right, *, strict=False):
     """Flatten only the correction signal next to a neighbour. Keep the source slope."""
-    n = min(len(y) // 2, max(64, round(sr*.005)))
+    if strict:
+        n = min(len(y), max(16, min(len(y) // 2, sr // 200)))
+    else:
+        n = min(len(y) // 2, max(64, round(sr*.005)))
     if not n:
         return
     wet = np.zeros((n, 1))
@@ -341,29 +354,45 @@ def verify(path, delivered, diagnosis, decision, candidate, plan):
     source, rate = decode(path)
     actual, sr = decode(delivered)
     if sr != rate or actual.shape != source.shape:
-        raise ValueError("delivered format mismatch")
+        raise SafetyError("delivered format mismatch")
     changed = decision["accepted"]
-    chosen = np.load(candidate / "candidate.npy", mmap_mode="r") if changed else source
     gain = 10**(plan["gain_db"]/20)
-    error = float(np.max(abs(actual - chosen.astype(np.float64)*gain)))
+    exact = plan.get("exact_qa", False)
+    digest = pcm_sha256(actual) if exact else None
+    if exact and changed:
+        # The signed-off full render was already quantized. Even one LSB is a different listen.
+        if gain != 1 or digest != decision["pcm_sha256"]:
+            raise SafetyError("tagged PCM SHA-256 differs from the reviewed candidate")
+        error = 0.
+    else:
+        chosen = np.load(candidate / "candidate.npy", mmap_mode="r") if changed else source
+        expected = chosen.astype(np.float64) * gain
+        error = float(np.max(abs(actual - expected)))
+        if exact and gain != 1 and digest != pcm_sha256(np.rint(expected / LSB) * LSB):
+            raise SafetyError("tagged PCM SHA-256 differs from the authorized uniform trim")
     identical = bool(np.array_equal(source, actual))
     if error > LSB or (not changed and gain == 1 and not identical):
-        raise ValueError("delivery changed protected PCM or added unexpected samples")
-    meters = peaks.measure(actual, sr, true_peak_dbfs(actual, sr))
+        raise SafetyError("delivery changed protected PCM or added unexpected samples")
+    try:
+        meters = peaks.measure(actual, sr, true_peak_dbfs(actual, sr), backend="rust" if exact else None)
+    except (ValueError, subprocess.SubprocessError) as exc:
+        raise SafetyError("invalid decoded true peak measurement") from exc
     tp = max(meters.values())
-    if tp > CEILING or abs(actual).max() >= 1:
-        raise ValueError("decoded true peak exceeds ceiling")
-    issues, metrics = _limits(source, actual / gain, sr, diagnosis, preserve_gain=False)
+    if not np.isfinite(tp) or tp > CEILING or abs(actual).max() >= 1:
+        raise SafetyError(f"decoded true peak exceeds ceiling: tp_dbtp={tp:.6f}, limit={CEILING}")
+    issues, metrics = _limits(source, actual / gain, sr, diagnosis,
+                              preserve_gain=changed and plan.get("preserve_gain", False))
     if issues:
-        raise ValueError(f"encoded QC failed {issues}")
+        raise SafetyError(f"encoded QC failed {issues}: {metrics}")
     level, before = integrated_lufs(actual, sr), diagnosis["lufs_i"]
     if before is not None and level is None:
-        raise ValueError("encoded audio fell below the loudness gate")
+        raise SafetyError("encoded audio fell below the loudness gate")
     shift = level - before - plan["gain_db"] if before is not None else metrics["change_lu"]
     dynamics = dynamics_metrics(actual, sr)
     if not np.isfinite(dynamics["dr"]):
         dynamics["dr"] = None
     return {"tp_dbtp": tp, "peak_meters": meters, "max_error": error, "bit_exact_pcm": identical, **dynamics,
+            **({"pcm_sha256": digest} if exact else {}),
             "correlation": metrics["correlation"], "loudness_change_lu": shift,
             "lufs": level, "frames": len(actual), "rate": sr,
             "channels": actual.shape[1]}
@@ -372,6 +401,7 @@ def verify(path, delivered, diagnosis, decision, candidate, plan):
 def verify_boundaries(tracks, paths, plan):
     """Measure adjacent decoded seams, including the gain-compensated first difference."""
     previous, boundaries = None, []
+    strict = plan.get("exact_qa", False)
     gain = 10**(plan["gain_db"]/20)
     for item, path in zip(tracks, paths, strict=True):
         src, _ = decode(item["source"])
@@ -380,11 +410,11 @@ def verify_boundaries(tracks, paths, plan):
         if previous:
             before, source_tail, output_tail = previous
             if before != fmt:
-                raise ValueError("gapless delivery requires a common sample rate and channel count")
+                raise SafetyError("gapless delivery requires a common sample rate and channel count")
             original = src[0] - source_tail[-1]
             emitted = dst[0] - output_tail[-1]
             change = float(np.max(abs(emitted - gain*original)))
-            tp = edge_peak(output_tail, _edge(dst, True))
+            tp = edge_peak(output_tail[-256:], _edge(dst, True))
             # Reject changed derivatives across the 16 protected samples on each
             # side as well as at the join. A single bad sample can hide behind
             # an otherwise identical crossing step.
@@ -394,12 +424,24 @@ def verify_boundaries(tracks, paths, plan):
             slope_error = float(np.max(abs(np.diff(residual, axis=0)), initial=0.))
             curvature_error = float(np.max(abs(np.diff(residual, n=2, axis=0)), initial=0.))
             click = change > 3*LSB or slope_error > 3*LSB or curvature_error > 5*LSB
-            if click or tp > CEILING:
-                raise ValueError(f"boundary gate failed before {item['id']}")
-            boundaries.append({"before": item["id"], "derivative_error": change, "tp_dbtp": tp,
+            edge_error = float(np.max(abs(residual)))
+            extra = {}
+            if strict:
+                extra["edge_error"] = edge_error
+                if fmt[1] == 2:
+                    window = round(.025 * rate)
+                    seam = evaluate_gapless_boundary(source_tail, src[:window], output_tail, dst[:window], rate)
+                    if not seam["passed"]:
+                        raise SafetyError(f"boundary before {item['id']}: {seam['violations']}")
+                    extra["stereo"] = seam
+            if click or not np.isfinite(tp) or tp > CEILING or (strict and edge_error > (0. if gain == 1 else LSB)):
+                raise SafetyError(f"boundary gate failed before {item['id']}: {change=}, {slope_error=}, "
+                                  f"{curvature_error=}, {edge_error=}, tp_dbtp={tp}")
+            boundaries.append({**extra, "before": item["id"], "derivative_error": change, "tp_dbtp": tp,
                                "new_click": click, "slope_error": slope_error,
                                "curvature_error": curvature_error,
                                "source_step": float(np.max(abs(original))),
                                "delivered_step": float(np.max(abs(emitted)))})
-        previous = (fmt, _edge(src, False), _edge(dst, False))
+        tail = max(256, round(.025 * rate)) if strict else 256
+        previous = (fmt, src[-tail:].astype(np.float64), dst[-tail:].astype(np.float64))
     return boundaries

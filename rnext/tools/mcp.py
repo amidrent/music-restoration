@@ -49,10 +49,19 @@ class Server:
             job_id = params.get('job_id', self.job_id)
             if job_id is not None and not isinstance(job_id, str):
                 return _error(request_id, -32602, 'Invalid job_id')
+            cursor = params.get('cursor')
+            if cursor not in (None, 'publication'):
+                return _error(request_id, -32602, 'Invalid tools cursor')
             try:
-                data = {'tools': handlers.list_tools(self.work_dir, job_id)}
+                tools = handlers.list_tools(self.work_dir, job_id)
             except ToolError as exc:
                 return _error(request_id, -32602, exc.code)
+            # Keep the original discovery page for analysis-only clients. Publishing
+            # is a separate MCP page; it never depends on optional plugin discovery.
+            if cursor is None:
+                data = {'tools': [t for t in tools if t['name'] != 'commit_album'], 'nextCursor': 'publication'}
+            else:
+                data = {'tools': [t for t in tools if t['name'] == 'commit_album']}
         elif method == 'tools/call':
             name, arguments = params.get('name'), params.get('arguments', {})
             if not isinstance(name, str) or name not in schema.SCHEMAS or not isinstance(arguments, dict):

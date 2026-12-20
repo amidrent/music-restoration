@@ -36,7 +36,7 @@ bindings = "pyo3"
 locked = true
 
 [tool.setuptools]
-packages = ["rnext", "rnext.cloud", "rnext.dsp", "rnext.ml", "rnext.phone", "rnext.album", "rnext.plugins", "scripts.mr_cli", "mr_cli"]
+packages = ["rnext", "rnext.cloud", "rnext.dsp", "rnext.ml", "rnext.phone", "rnext.album", "rnext.plugins", "rnext.tools", "scripts.mr_cli", "mr_cli"]
 package-dir = {mr_cli = "scripts/mr_cli"}
 
 [tool.pytest.ini_options]

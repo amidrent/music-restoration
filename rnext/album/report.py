@@ -93,6 +93,8 @@ audio[data-active]{outline:2px solid var(--teal);outline-offset:3px;border-radiu
 details{color:var(--sub);font-size:14px}summary{cursor:pointer;color:var(--teal)}
 summary:focus-visible,a:focus-visible,button:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
 main{overflow-wrap:anywhere}
+.recipe{padding-left:1.4em;margin:.5em 0 1em}.recipe code{color:var(--teal)}
+.hf-badge{display:inline-block;border:1px solid currentColor;border-radius:4px;padding:2px 7px;color:#ffd497}
 body.blind .measurement,main:target .measurement,body:not(.blind) .blind-only{display:none}
 nav,.ballot{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:20px 0}
 button{cursor:pointer;font:600 14px system-ui;padding:11px 17px;color:var(--paper);
@@ -190,10 +192,49 @@ def _ballot(track, checksum):
             + "</div>")
 
 
+def _agent_details(row):
+    """Only render escaped, public recipe data inside the measurements panel."""
+    def recipe(steps):
+        items = []
+        for step in steps:
+            params = ", ".join(f"{k}={v}" for k, v in step["params"].items())
+            label = step["tool"] + (f" ({params})" if params else "")
+            items.append(f'<li><code translate="no">{escape(label)}</code></li>')
+        return '<ol class="recipe">' + ''.join(items) + '</ol>'
+
+    parts = []
+    if trace := row.get("agent_trace"):
+        parts.append(f'<h3>Agent recipe</h3><p>{escape(trace["rationale"])}</p>' + recipe(trace["steps"]))
+        if rejected := trace.get("rejected_trials"):
+            parts.append(f'<details><summary>Rejected trials ({len(rejected)})</summary>')
+            for trial in rejected:
+                reason = ", ".join([trial["reason"], *trial.get("defects", [])]).replace("_", " ")
+                parts.append(f'<p>{escape(trial["scope"])} · {escape(reason)}</p>' + recipe(trial["steps"]))
+            parts.append('</details>')
+    if row.get("synthesized_hf_band"):
+        parts.append('<p><code class="hf-badge" translate="no">synthesized_hf_band</code> '
+                     'Preview only. The synthesized band is not part of the master.</p>')
+    return ''.join(parts)
+
+
 def html_report(doc, target: Path):
     """Render a standalone local HTML index. All untrusted album text is escaped."""
+    agent = doc.get("schema") == "mr-album/v5"
+
+    def media(name, mime):
+        if not agent:
+            return escape(name)
+        # A single downloaded report must play without its Drive folder or network access.
+        path = target.parent / name
+        if path.is_symlink() or not path.resolve().is_relative_to(target.parent.resolve()):
+            raise ValueError("report media outside release")
+        return f'data:{mime};base64,' + base64.b64encode(path.read_bytes()).decode('ascii')
+
     album = doc["release"]
-    art = f'<img alt="Front cover" src="{album["cover"]["file"]}">' if album["cover"] else ""
+    art = ""
+    if cover := album["cover"]:
+        src = media(cover["file"], "image/png" if cover["file"].endswith(".png") else "image/jpeg")
+        art = f'<img alt="Front cover" src="{src}">'
     title, artist = escape(album["album"]), escape(album["artist"])
     rows = doc["tracks"]
     gain = doc["album_gain_db"]
@@ -209,11 +250,12 @@ def html_report(doc, target: Path):
     stats = _stats([("Tracks", len(rows)), ("Repaired", sum(t["accepted"] for t in rows)),
                     ("Album gain", f"{gain:.2f} dB"), ("Highest peak", f'{doc["max_tp_dbtp"]:.2f} dBTP'),
                     ("Arc drift", f'{doc["arc_drift_lu"]:.3f} LU'), ("New edge clicks", doc["new_edge_clicks"])])
+    media_policy = "data:" if agent else "'self' file:"
     body = [f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{script_hash}'; img-src 'self' file:; media-src 'self' file:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{script_hash}'; img-src {media_policy}; media-src {media_policy}">
 <title>{title} · Mastering report</title><style>{STYLE}</style><main id="blind">
-<header><div><div class="kicker">Mastering report &nbsp; / &nbsp; MR 4</div>
+<header><div><div class="kicker">Mastering report &nbsp; / &nbsp; MR {5 if agent else 4}</div>
 <h1>{title}</h1><p>{artist}</p></div>{art}</header>"""]
     if any(t["listening"]["abx"] for t in rows):
         body.append(f"""<nav aria-label="Listening test"><button id="mode" class="secondary">Blind listening</button>
@@ -258,9 +300,10 @@ The main readings come from the delivered audio. Each spectrogram uses the same 
         defects = ", ".join(escape(d.replace("_", " ")) for d in row["critic"].get("defects", ()))
         if defects:
             evidence = f"<strong>{defects}</strong> · {evidence}"
+        spectrum = media(f"{directory}/spectrum.png", "image/png")
         section = "<section>" if view["abx"] else '<section class="measurement">'
         body.append(f"""{section}<small class="measurement">{label} · {status}</small>
-<h2><span class="number">{i:02d}</span>{name}</h2><div class="measurement"><p>{evidence}</p>{stats}
+<h2><span class="number">{i:02d}</span>{name}</h2><div class="measurement">{_agent_details(row)}<p>{evidence}</p>{stats}
 <details><summary>Compare source and delivery</summary>
 <p>{peak_comparison} ·
 Loudness {_fmt(before["lufs_i"])} → {_fmt(qc["lufs"])} LUFS ·
@@ -268,14 +311,15 @@ L/R correlation {_fmt(before["correlation"])} → {_fmt(qc["correlation"])}</p>
 <p>Dynamic range {_fmt(before["dr"])} → {_fmt(qc.get("dr"))} dB ·
 Crest factor {_fmt(before["crest_db"])} → {_fmt(qc.get("crest_db"))} dB ·
 Lyrics from {escape(row["lyrics_source"])}</p></details>
-<figure><img loading="lazy" alt="Source and delivery spectra" src="{directory}/spectrum.png">
+<figure><img loading="lazy" alt="Source and delivery spectra" src="{spectrum}">
 <figcaption>Excerpt begins at {view['start_s']:.2f} s · {view['seconds']:.2f} seconds</figcaption></figure></div>""")
         if view["abx"]:
             body.append(f'<p class="measurement">Blind comparison · level difference {view["level_difference_db"]:.3f} dB</p>')
             body.append('<div class="comparison">')
             for letter in "ABX":
+                audio = media(f"{directory}/{letter}.wav", "audio/wav")
                 body.append(f'<label><strong>{letter}</strong><audio controls preload="metadata" '
-                            f'src="{directory}/{letter}.wav"></audio></label>')
+                            f'src="{audio}"></audio></label>')
             body.append("</div>")
             body.append(_ballot(f"{i:03d}", sha256_file(target.parent / directory / "X.wav")))
         body.append("</section>")

@@ -54,7 +54,7 @@ def _parser():
     add.add_argument("--backend", choices=("rust", "python"), default="rust",
                      help="DSP implementation (default rust; python reproduces the v4 reference)")
     add.add_argument("--auto", action="store_true",
-                     help="deterministic album run; opt into the tuned schedule with Rust")
+                     help="deterministic regression baseline (v4 with --backend python; tuned schedule with rust)")
     add.add_argument("--extended-declip", action="store_true",
                      help="use 640 CPU iterations per damaged block instead of 400")
     add.add_argument("--allow-clean-trim", action="store_true",
@@ -104,7 +104,8 @@ def _request(args):
 def _run(args):
     if args.command == "doctor":
         return preflight.doctor(offline=args.offline, drive=not args.no_drive)
-    from rnext.album.pipeline import Request, process
+    from rnext.album.pipeline import MetadataRequired, Request, process
+    from rnext.album.quality import SafetyError
     from rnext.album.store import State
 
     with State(args.work_dir.expanduser()) as state:
@@ -122,7 +123,11 @@ def _run(args):
         def progress(stage, job):
             print(f"[{job}] {stage}", file=sys.stderr, flush=True)
 
-        return process(state, request, progress=progress, retry_failed=args.command == "resume")
+        try:
+            return process(state, request, progress=progress, retry_failed=args.command == "resume")
+        except (MetadataRequired, SafetyError) as exc:
+            # Preserve the public v4 CLI error type; the tools transport uses typed codes.
+            raise ValueError(str(exc)) from exc
 
 
 def _tools(args):

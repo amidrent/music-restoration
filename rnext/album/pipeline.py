@@ -25,6 +25,10 @@ from rnext.dsp.rust_backend import use_backend
 DISCOVER, DIAGNOSE, RESTORE, QA, TAG, PUBLISH = STAGES
 
 
+class MetadataRequired(ValueError):
+    """The caller requested verified metadata and coverage is incomplete."""
+
+
 @dataclass(frozen=True)
 class Request:
     """Fully resolved user settings. No credentials are stored with a job."""
@@ -221,13 +225,20 @@ def _tag_one(item, release, total, plan, catalog, out):
     choice = item["qa"].data
     proposal = item["proposal"].path
     diagnosis = item["diagnosis"].data
-    quality.render(source, choice, proposal, plan, target)
+    if plan.get("exact_qa") and choice["accepted"]:
+        # A full-track tool candidate is already a lossless, peak-controlled master.
+        shutil.copyfile(item["approved"], target)
+    else:
+        quality.render(source, choice, proposal, plan, target)
     disc = re.fullmatch(r"(?:cd|disc|disk)[ _.-]*(\d+)", item["origin"].parent.name, re.I)
     tags = metadata.tag(source, target, release, int(item["id"]), total,
                         diagnosis["frames"] / diagnosis["sample_rate"], catalog,
                         cue_title=item["cue_title"], cue_artist=item["cue_artist"],
                         disc=int(disc[1]) if disc else None, sidecars=item["sidecars"])
-    qc = quality.verify(source, target, diagnosis, choice, proposal, plan)
+    try:
+        qc = quality.verify(source, target, diagnosis, choice, proposal, plan)
+    except quality.SafetyError as exc:
+        raise quality.SafetyError(f"track {item['id']}: {exc}") from exc
     return {**tags, "qc": qc, "filename": target.name}
 
 
@@ -242,8 +253,24 @@ def _assemble(tracks, release, summary, out):
     for track in tracks:
         number = track["id"]
         name = number + " - " + delivery.component(track["tagged"].data["title"])
-        for file in track["tagged"].path.iterdir():
-            shutil.copyfile(file, package / (name + file.suffix))
+        tagged = track["tagged"]
+        for filename, digest in tagged.files.items():
+            file = tagged.path / filename
+            if file.is_symlink() or filename not in (number + ".flac", number + ".lrc"):
+                raise quality.SafetyError(f"track {number}: unexpected tagged artifact")
+            target = package / (name + file.suffix)
+            shutil.copyfile(file, target)
+            if sha256_file(target) != digest:
+                raise quality.SafetyError(f"track {number}: tagged file SHA-256 changed during assembly")
+        if preview := track.get("preview"):
+            directory = package / "previews"
+            directory.mkdir(exist_ok=True)
+            for role, path in preview["preview_artifacts"].items():
+                target = directory / Path(path).name
+                with Path(path).open("rb") as src, target.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                if sha256_file(target) != preview["preview_sha256"][role]:
+                    raise ValueError("HF preview changed during assembly")
         materials = track["view"].path
         shutil.copytree(materials / "public", package / "listening" / number)
         if (materials / "answer.json").exists():
@@ -304,7 +331,7 @@ def _track_record(track):
             "reason": proposal.get("reason") if not decision["accepted"] else None,
             "critic": {k: v for k, v in decision.items() if k != "excerpt"},
             **{k: v for k, v in track["tagged"].data.items() if k != "filename"},
-            "listening": track["view"].data}
+            "listening": track["view"].data, **track.get("agent_record", {})}
 
 
 def process(state: State, request: Request, *, critic=None, catalog=None, drive_client=None,
@@ -398,76 +425,98 @@ def process(state: State, request: Request, *, critic=None, catalog=None, drive_
                 decision = t["qa"].data
                 t["qa"] = replace(t["qa"], data={**decision, "accepted": False,
                                   "listening_status": decision["status"], "status": "album_headroom_fallback"})
+        return finalize_album(state, job, request, tracks, choices, plan, root, ranking, selected,
+                              catalog=catalog, gpu=gpu, notify=notify, drive_client=drive_client,
+                              phone_client=phone_client)
+
+
+def finalize_album(state, job, request, tracks, choices, plan, root, ranking, selected, *,
+                   catalog=None, gpu=None, notify=None, drive_client=None, phone_client=None,
+                   tool_ledger=None, before_publish=None, publish=True):
+    """Tag, reopen, verify, report and optionally publish the adjudicated album in source order."""
+    ledger, scope = tool_ledger or (state, job)
+    if notify:
         notify(TAG, job)
-        catalog = catalog or metadata.Catalog(request.offline)
-        artist, title = sources.identity(request.name)
-        artist = artist or ranking.get("artist_hint", "")
-        # Explicit artist and title are already part of the immutable request.
-        album_files = {p: sha for p, sha in selected["hashes"].items()
-                       if Path(p).suffix.casefold() != ".lrc"}
-        release_deps = [{**selected, "hashes": album_files}, len(tracks)]
-        if ranking.get("artist_hint"):
-            release_deps.append(artist)
-        release = state.step(job, TAG, "release", release_deps, lambda out: catalog.album(
-            root, [t["origin"] for t in tracks], artist, title, out),
-            valid=lambda a: not request.require_metadata or bool(a.data["cover"]))
-        if request.require_metadata and not release.data["cover"]:
-            raise ValueError("verified artwork of at least 1000 x 1000 missing")
-        for t, choice in zip(tracks, choices):
-            t["sidecars"] = metadata.lyric_files(t["source"], map(Path, selected["hashes"]),
-                                                 origin=t["origin"], cue_title=t["cue_title"])
-            lyrics = {str(p): selected["hashes"][str(p)] for p in t["sidecars"]}
-            tag_inputs = [release.digest, choice, plan, str(t["origin"]), t["cue_title"],
-                          t["cue_artist"], lyrics]
-            t["tagged"] = state.step(job, TAG, t["id"], tag_inputs,
-                                     lambda out: _tag_one(t, release, len(tracks), plan, catalog, out),
-                                     valid=lambda a: not request.require_metadata or a.data["synced"]
-                                     or a.data["lyrics_source"] == "instrumental")
-            data = t["tagged"].data
-            if request.require_metadata and not data["synced"] and data["lyrics_source"] != "instrumental":
-                raise ValueError(f"synced lyrics missing for track {t['id']}")
-            t["master"] = t["tagged"].path / data["filename"]
-            t["view"] = state.step(job, TAG, "view-" + t["id"], [t["sha256"], t["tagged"].digest],
-                                   lambda out: report.listening_material(
-                                       t["source"], t["master"], t["qa"].data["accepted"], out))
-        boundaries = state.step(job, TAG, "boundaries", [t["tagged"].digest for t in tracks],
-                                lambda _: {"seams": quality.verify_boundaries(
-                                    tracks, [t["master"] for t in tracks], plan)}).data["seams"]
-        records = [_track_record(t) for t in tracks]
-        shifts = [r["qc"]["loudness_change_lu"] for r in records]
-        arc = max(shifts) - min(shifts)
-        if arc > quality.MAX_ARC_LU:
-            raise ValueError("inter-track loudness arc changed")
-        comparisons = masters.evaluate(state, job, root, tracks)
-        # Recheck pins immediately before publication, including local sidecars.
-        if any(sha256_file(p) != digest for p, digest in selected["hashes"].items()):
-            raise ValueError("selected source changed during mastering")
-        summary = {"schema": "mr-album/v4", "job": job, "release": release.data, "ranking": ranking,
-                   "album_gain_db": plan["gain_db"], "boundaries": boundaries,
-                   "new_edge_clicks": sum(b["new_click"] for b in boundaries),
-                   "max_tp_dbtp": max([r["qc"]["tp_dbtp"] for r in records] + [s["tp_dbtp"] for s in boundaries]),
-                   "arc_drift_lu": arc, "tracks": records, "gpu": gpu.data if gpu else {"status": "disabled"},
-                   "spend_or_reserved_micro": {c: state.spent(job, c) for c in ("CU", "USD")}}
-        if comparisons:
-            summary["independent_masters"] = comparisons
+    catalog = catalog or metadata.Catalog(request.offline)
+    artist, title = sources.identity(request.name)
+    artist = artist or ranking.get("artist_hint", "")
+    # Explicit artist and title are already part of the immutable request.
+    album_files = {p: sha for p, sha in selected["hashes"].items()
+                   if Path(p).suffix.casefold() != ".lrc"}
+    release_deps = [{**selected, "hashes": album_files}, len(tracks)]
+    if ranking.get("artist_hint"):
+        release_deps.append(artist)
+    release = state.step(job, TAG, "release", release_deps, lambda out: catalog.album(
+        root, [t["origin"] for t in tracks], artist, title, out),
+        valid=lambda a: not request.require_metadata or bool(a.data["cover"]))
+    if request.require_metadata and not release.data["cover"]:
+        raise MetadataRequired("verified artwork of at least 1000 x 1000 missing")
+    for t, choice in zip(tracks, choices, strict=True):
+        t["sidecars"] = metadata.lyric_files(t["source"], map(Path, selected["hashes"]),
+                                             origin=t["origin"], cue_title=t["cue_title"])
+        lyrics = {str(p): selected["hashes"][str(p)] for p in t["sidecars"]}
+        tag_inputs = [release.digest, choice, plan, str(t["origin"]), t["cue_title"],
+                      t["cue_artist"], lyrics]
+        t["tagged"] = state.step(job, TAG, t["id"], tag_inputs,
+                                 lambda out: _tag_one(t, release, len(tracks), plan, catalog, out),
+                                 valid=lambda a: not request.require_metadata or a.data["synced"]
+                                 or a.data["lyrics_source"] == "instrumental")
+        data = t["tagged"].data
+        if request.require_metadata and not data["synced"] and data["lyrics_source"] != "instrumental":
+            raise MetadataRequired(f"synced lyrics missing for track {t['id']}")
+        t["master"] = t["tagged"].path / data["filename"]
+        t["view"] = state.step(job, TAG, "view-" + t["id"], [t["sha256"], t["tagged"].digest],
+                               lambda out: report.listening_material(
+                                   t["source"], t["master"], t["qa"].data["accepted"], out))
+    boundaries = state.step(job, TAG, "boundaries", [t["tagged"].digest for t in tracks],
+                            lambda _: {"seams": quality.verify_boundaries(
+                                tracks, [t["master"] for t in tracks], plan)}).data["seams"]
+    records = [_track_record(t) for t in tracks]
+    shifts = [r["qc"]["loudness_change_lu"] for r in records]
+    arc = max(shifts) - min(shifts)
+    if not np.isfinite(arc) or arc > quality.MAX_ARC_LU:
+        raise quality.SafetyError(f"inter-track loudness arc changed: arc_drift_lu={arc}")
+    # A sealed tool job cannot authorize reads from an adjacent masters/ directory.
+    comparisons = [] if tool_ledger else masters.evaluate(state, job, root, tracks)
+    summary = {"schema": "mr-album/v5" if tool_ledger else "mr-album/v4", "job": job,
+               "release": release.data, "ranking": ranking,
+               "album_gain_db": plan["gain_db"], "boundaries": boundaries,
+               "new_edge_clicks": sum(b["new_click"] for b in boundaries),
+               "max_tp_dbtp": max([r["qc"]["tp_dbtp"] for r in records] + [s["tp_dbtp"] for s in boundaries]),
+               "arc_drift_lu": arc, "tracks": records, "gpu": gpu.data if gpu else {"status": "disabled"},
+               "spend_or_reserved_micro": {c: ledger.spent(scope, c) for c in ("CU", "USD")}}
+    if tool_ledger:
+        summary["job_id"] = scope
+    if comparisons:
+        summary["independent_masters"] = comparisons
+    if notify:
         notify(PUBLISH, job)
-        bundle = state.step(job, PUBLISH, "bundle", [summary, [t["view"].digest for t in tracks]],
-                            lambda out: _assemble(tracks, release, summary, out))
-        receipts = _publish(state, job, request, bundle, drive_client, phone_client)
-        result = {"job": job, "tracks": len(tracks), "processed": sum(r["accepted"] for r in records),
-                  "origin": ranking["origin"], "selected_edition": ranking["editions"][ranking["selected"]]["edition"],
-                  "critic_status": dict(Counter(r["critic"]["status"] for r in records)),
-                  "new_edge_clicks": summary["new_edge_clicks"], "album_gain_db": plan["gain_db"],
-                  "gpu": summary["gpu"]["status"],
-                  "vetoes": [r["track"] for r in records if not r["accepted"]
-                             and r["proposal"]["status"] == "processed_candidate"],
-                  "report": str(Path(request.dest) / "report.html"),
-                  "abx_key": str(bundle.path / "abx-key.json"), "delivery": receipts,
-                  "cover": release.data["cover"], "synced": sum(r["synced"] for r in records),
-                  "max_tp_dbtp": summary["max_tp_dbtp"], "arc_drift_lu": arc,
-                  "spend_or_reserved_micro": summary["spend_or_reserved_micro"],
-                  "exposure_micro": {c: state.exposure(job, c) for c in ("CU", "USD")}}
-        if bundle.data["abx_trials"]:
-            result["blind_report"] = Path(result["report"]).as_uri() + "#blind"
-        state.finish(job, result)
-        return result
+    bundle = state.step(job, PUBLISH, "bundle", [summary, [t["view"].digest for t in tracks]],
+                        lambda out: _assemble(tracks, release, summary, out))
+    # Recheck pins immediately before publication, including local sidecars.
+    if before_publish:
+        before_publish()
+    if any(sha256_file(p) != digest for p, digest in selected["hashes"].items()):
+        raise ValueError("selected source changed during mastering")
+    receipts = _publish(state, job, request, bundle, drive_client, phone_client) if publish else {}
+    directory = Path(request.dest) if publish else bundle.path / "release"
+    result = {"job": job, "tracks": len(tracks), "processed": sum(r["accepted"] for r in records),
+              "origin": ranking["origin"], "selected_edition": ranking["editions"][ranking["selected"]]["edition"],
+              "critic_status": dict(Counter(r["critic"]["status"] for r in records)),
+              "new_edge_clicks": summary["new_edge_clicks"], "album_gain_db": plan["gain_db"],
+              "gpu": summary["gpu"]["status"],
+              "vetoes": [r["track"] for r in records if not r["accepted"]
+                         and r["proposal"]["status"] == "processed_candidate"],
+              "report": str(directory / "report.html"),
+              "abx_key": str(bundle.path / "abx-key.json"), "delivery": receipts,
+              "cover": release.data["cover"], "synced": sum(r["synced"] for r in records),
+              "max_tp_dbtp": summary["max_tp_dbtp"], "arc_drift_lu": arc,
+              "spend_or_reserved_micro": summary["spend_or_reserved_micro"],
+              "exposure_micro": {c: ledger.exposure(scope, c) for c in ("CU", "USD")}}
+    if tool_ledger:
+        result.update(job_id=scope, published=publish, report_json=str(directory / "report.json"),
+                      abx_work_dir=str(state.root))
+    if bundle.data["abx_trials"]:
+        result["blind_report"] = Path(result["report"]).as_uri() + "#blind"
+    state.finish(job, result)
+    return result

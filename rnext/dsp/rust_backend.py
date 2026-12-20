@@ -18,7 +18,8 @@ def get_backend(backend='rust'):
         raise ValueError(f'unknown DSP backend: {backend}')
     try:
         extension = import_module('mr_dsp')
-        exports = ('multiscale_declip', 'supported_peaks', 'true_peak_oversampled', 'block_stats')
+        exports = ('multiscale_declip', 'supported_peaks', 'true_peak_oversampled', 'block_stats',
+                   'transient_expand')
         if not all(callable(getattr(extension, name, None)) for name in exports):
             raise ImportError('incomplete mr_dsp extension')
         return extension
@@ -36,6 +37,8 @@ def selected(backend=None):
 @contextmanager
 def use_backend(backend, *, schedule='v4_default'):
     """Bind a job without changing process globals or other concurrent requests."""
+    if schedule not in ('v4_default', 'v5_tuned') or (backend == 'python' and schedule != 'v4_default'):
+        raise ValueError(f'unsupported {backend} DSP schedule: {schedule}')
     token = _active.set((get_backend(backend), schedule))
     try:
         yield
