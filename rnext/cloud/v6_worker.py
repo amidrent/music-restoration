@@ -365,8 +365,13 @@ def run_task(task, source, output, *, model_dir, options=None, backend=None, fet
         code = type(exc).__name__
         if code == 'OutOfMemoryError':
             code = 'OUT_OF_MEMORY'
-        elif str(exc) in ('TRACK_TOO_LONG', 'MODEL_HASH_MISMATCH', 'LICENSE_UNAPPROVED',
-                          'UNSAFE_CHECKPOINT_FORMAT', 'ANTI_HALLUCINATION_FAILED'):
+        elif str(exc) in (
+            'TRACK_TOO_LONG', 'MODEL_HASH_MISMATCH', 'LICENSE_UNAPPROVED',
+            'UNSAFE_CHECKPOINT_FORMAT', 'ANTI_HALLUCINATION_FAILED',
+            'invalid chunk estimate', 'unexpected model channels or frame count',
+            'invalid model estimate', 'misaligned delivered stem', 'sample rate mismatch',
+            'invalid native audio format', 'unsupported model role',
+        ):
             code = str(exc)
         _write_json(output / 'worker_report.json', dict(status='failed', task=task, error=code))
         raise
