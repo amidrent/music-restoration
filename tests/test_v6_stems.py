@@ -509,3 +509,15 @@ def test_tail_padding_tail_trim_and_true_stereo_downmix():
     assert np.array_equal(roundtrip_align(x, 6), x[:6])
     assert np.array_equal(roundtrip_align(x, 13), np.vstack([x, np.zeros((2, 2))]))
     assert np.array_equal(from_stereo(x, 1), (x[:, :1] + x[:, 1:]) / 2)
+
+
+def test_finalize_delivery_uses_custom_stricter_peak_fn():
+    sr = 44100
+    x = np.full((1024, 2), 0.2, dtype=np.float64)
+    y = np.full((1024, 2), 0.5, dtype=np.float64)
+    # Custom oversampled peak meter reports hotter than sample peak (-6.02 dBFS).
+    delivered, gain = finalize_delivery(x, y, sr, False, peak_fn=lambda arr, rate: -0.5)
+    assert gain == pytest.approx(-1.06 - (-0.5), abs=1e-12)
+    np.testing.assert_allclose(delivered, y * 10.0 ** (gain / 20.0), rtol=0.0, atol=1e-15)
+    ident, ident_gain = finalize_delivery(x, y, sr, True, peak_fn=lambda arr, rate: 99.0)
+    assert ident is x and ident_gain == 0.0

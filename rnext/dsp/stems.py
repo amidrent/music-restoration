@@ -107,7 +107,7 @@ def delta_recombine(x, stems, restored, gains_db=None):
     return _audio(x.astype(np.float64) + delta), False
 
 
-def finalize_delivery(x, y, sr, all_skipped, *, target_dbtp=DELIVERY_TARGET):
+def finalize_delivery(x, y, sr, all_skipped, *, target_dbtp=DELIVERY_TARGET, peak_fn=None):
     """Return (delivery PCM, output_gain_db) for one raw delta mix.
 
     Identity returns the original array without metering or scaling. Otherwise
@@ -123,7 +123,7 @@ def finalize_delivery(x, y, sr, all_skipped, *, target_dbtp=DELIVERY_TARGET):
     if all_skipped:
         return x, 0.0
     y64 = y.astype(np.float64, copy=False)
-    peak = true_peak_dbfs(y64, sr)
+    peak = float(peak_fn(y64, sr)) if peak_fn is not None else true_peak_dbfs(y64, sr)
     if not np.isfinite(peak):
         raise ValueError('INVALID_ARGUMENT: non-finite true peak')
     output_gain_db = min(0.0, float(target_dbtp) - peak)

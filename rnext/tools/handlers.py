@@ -397,7 +397,10 @@ def render_stem_candidate(state: ToolState, job: Job, *, track_id: str, stems_ar
     try:
         raw, skipped, _ = stem_dsp.apply_album_stem_recipes(x, originals, sr, track.bits, stem_recipes,
                                                            parent_profile=profile, backend=job.backend)
-        delivered, gain = stems.finalize_delivery(x, raw, sr, skipped)
+        with use_backend(job.backend):
+            delivered, gain = stems.finalize_delivery(
+                x, raw, sr, skipped,
+                peak_fn=lambda arr, rate: max(diagnosis.peak_dbfs(arr, rate), stems.true_peak_dbfs(arr, rate)))
     except ValueError as exc:
         code = 'UNSUPPORTED_EDIT' if str(exc).startswith('UNSUPPORTED_EDIT') else 'INVALID_ARGUMENT'
         raise ToolError(code, 'stem DSP rejected the requested edit') from exc
