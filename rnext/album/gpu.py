@@ -84,7 +84,7 @@ class _BoundedRunner:
             left = self.deadline - time.monotonic()
             if left <= 0:
                 raise colab.ColabError("GPU wall budget exhausted")
-            limit = min(300. if verb in ("new", "exec") else 150., left)
+            limit = min(600. if verb == "exec" else (300. if verb == "new" else 150.), left)
             if verb == 'new':
                 # Leave room for the rate probe (90 s) and stop (120 s) even
                 # when provisioning stalls before the rate is known.
@@ -99,8 +99,10 @@ class _BoundedRunner:
             self.rate, count = self._usage(probe.stdout)
             if count != 1 or self.rate <= 0 or not math.isfinite(self.rate):
                 raise colab.ColabError("unconfirmed T4 assignment or rate")
-            # Keep at least 120 s for teardown. Never extend the original deadline.
-            self.deadline = min(self.deadline, self.started + self.cap * 3600 / self.rate - 120.)
+            # Keep at least 120 s for teardown and cap total wall time at 720 s.
+            # Using the confirmed server burn rate allows 5–10 min T4 runs while
+            # strictly enforcing the reservation's CU budget (e.g. 240 s at 40/hr).
+            self.deadline = self.started + min(720., self.cap * 3600 / self.rate - 120.)
             if self.deadline <= time.monotonic():
                 raise colab.ColabError("reported burn rate exceeds time budget")
         return proc
@@ -239,7 +241,7 @@ def run_v6_task(state: State, scope, request_key, source, output, *, task, job_c
                 raise colab.ColabError('low_balance')
             config = colab.ColabJobConfig(
                 input_path=source, out_dir=output, task=task, gpu='T4', auth=auth,
-                session=f'mr6-{fingerprint([scope, request_key])[:16]}', timeout_s=240,
+                session=f'mr6-{fingerprint([scope, request_key])[:16]}', timeout_s=540,
                 min_cu=guard.cap, extra_options=options, session_root=root)
             report = _v6_receipt(guard, config, digest, model_pins, binding, max_alloc_cu_micro)
             _verify_v6_files(job, output, report, names)
