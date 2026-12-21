@@ -169,7 +169,10 @@ def _limits(x, y, sr, profile, *, preserve_gain, spike_pcm=None, spike_scale=1.)
         jumps = abs(np.diff(check[sl], axis=0))
         step = max(step, float(jumps.max()))
         src_jumps = abs(np.diff(x[sl], axis=0)) * src_scale
-        excess = max(excess, float((jumps - np.maximum(.95, src_jumps + .05)).max()))
+        # Allow modest proportional growth (<= +1.58 dB) on existing large source transients
+        # so legitimate transient expansion passes while clicks/discontinuities still fail.
+        allowed = np.maximum(.95, np.maximum(src_jumps + .05, src_jumps * 1.20))
+        excess = max(excess, float((jumps - allowed).max()))
     if excess > 0:
         reasons.append("new_spike")
     return reasons, {"candidate_lufs": level, "change_lu": change, "pre_gain_tp": peak,

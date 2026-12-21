@@ -370,6 +370,19 @@ def test_limits_checks_new_spike_on_delivered_pcm_when_trimmed():
     delivered_bad[2001, 0] = -0.99
     issues_bad, _ = quality._limits(x, y_hot, SR, prof, preserve_gain=False, spike_pcm=delivered_bad, spike_scale=1.0)
     assert 'new_spike' in issues_bad
+    # Proportional <= 1.20x lift on an already-large transient passes; a 1.35x spike fails.
+    x_big = x.copy()
+    x_big[600, 0], x_big[601, 0] = -0.85, 0.85
+    deliv_exp = x_big * 0.677
+    deliv_exp[600, 0], deliv_exp[601, 0] = -0.85 * 0.677 * 1.14, 0.85 * 0.677 * 1.14
+    issues_exp, _ = quality._limits(x_big, deliv_exp / 0.677, SR, prof, preserve_gain=False,
+                                    spike_pcm=deliv_exp, spike_scale=0.677)
+    assert 'new_spike' not in issues_exp
+    deliv_jump = x_big * 0.677
+    deliv_jump[600, 0], deliv_jump[601, 0] = -0.85 * 0.677 * 1.35, 0.85 * 0.677 * 1.35
+    issues_jump, _ = quality._limits(x_big, deliv_jump / 0.677, SR, prof, preserve_gain=False,
+                                     spike_pcm=deliv_jump, spike_scale=0.677)
+    assert 'new_spike' in issues_jump
 
 
 def test_mcp_discovery_schema_and_call(tmp_path):
