@@ -8,14 +8,18 @@ from numbers import Real
 import numpy as np
 from scipy import signal
 
+from rnext.dsp.contour import true_peak_dbfs
+from rnext.dsp.mastering import CEILING, DELIVERY_TARGET
+
 
 STEM_ORDER = ('bass', 'drums', 'other', 'vocals')
 
 
 def _audio(x):
     x = np.asarray(x)
-    if x.ndim != 2 or x.shape[1] not in (1, 2):
-        raise ValueError('INVALID_ARGUMENT: expected PCM [samples, 1 or 2]')
+    if (x.ndim != 2 or x.shape[1] not in (1, 2) or not x.size
+            or x.dtype.kind not in 'fiu' or not np.isfinite(x).all()):
+        raise ValueError('INVALID_ARGUMENT: expected nonempty finite PCM [samples, 1 or 2]')
     return x
 
 
@@ -29,15 +33,13 @@ def resample_audio(x, src_sr, target_sr):
 
 
 def roundtrip_align(y, orig_len):
-    """Centre-trim excess frames (odd extra at the end), or pad only the tail."""
+    """Preserve resample_poly's sample-zero anchor; trim or pad only the tail."""
     y = _audio(y)
-    if orig_len < 0:
-        raise ValueError('INVALID_ARGUMENT: negative frame count')
-    extra = len(y) - orig_len
-    if extra < 0:
-        return np.pad(y, ((0, -extra), (0, 0)))
-    start = extra // 2
-    return y[start:start + orig_len]
+    if not isinstance(orig_len, (int, np.integer)) or orig_len <= 0:
+        raise ValueError('INVALID_ARGUMENT: expected a positive frame count')
+    if len(y) < orig_len:
+        return np.pad(y, ((0, orig_len - len(y)), (0, 0)))
+    return y[:orig_len]
 
 
 def to_stereo(x):
@@ -89,11 +91,11 @@ def delta_recombine(x, stems, restored, gains_db=None):
     for name in STEM_ORDER:
         db = gains_db.get(name, 0.0)
         gain = gain_factor(db)
-        stem = np.asarray(stems[name], dtype=np.float64)
-        edit = np.asarray(restored.get(name, stem), dtype=np.float64)
+        stem = _audio(stems[name]).astype(np.float64, copy=False)
+        edit = _audio(restored[name]).astype(np.float64, copy=False) if name in restored else stem
         if stem.shape != x.shape or edit.shape != x.shape:
             raise ValueError(f'INVALID_ARGUMENT: misaligned {name} PCM')
-        if db == 0.0 and np.array_equal(edit, stem):
+        if db == 0.0 and (edit is stem or np.array_equal(edit, stem)):
             continue
         change = gain * edit - stem
         if delta is None:
@@ -102,7 +104,30 @@ def delta_recombine(x, stems, restored, gains_db=None):
             delta += change
     if delta is None:
         return x.copy(), True
-    return x.astype(np.float64) + delta, False
+    return _audio(x.astype(np.float64) + delta), False
+
+
+def finalize_delivery(x, y, sr, all_skipped, *, target_dbtp=DELIVERY_TARGET):
+    """Return (delivery PCM, output_gain_db) for one raw delta mix.
+
+    Identity returns the original array without metering or scaling. Otherwise
+    apply one linked float64 trim, never boost or relax the project ceiling.
+    """
+    x, y = _audio(x), _audio(y)
+    if x.shape != y.shape or not isinstance(all_skipped, (bool, np.bool_)):
+        raise ValueError('INVALID_ARGUMENT: misaligned mix or invalid identity flag')
+    if not isinstance(sr, (int, np.integer)) or sr < 4000:
+        raise ValueError('INVALID_ARGUMENT: expected an integer sample rate >= 4000 Hz')
+    if not isinstance(target_dbtp, Real) or not -np.inf < target_dbtp <= CEILING:
+        raise ValueError(f'INVALID_ARGUMENT: target_dbtp must be finite and <= {CEILING}')
+    if all_skipped:
+        return x, 0.0
+    y64 = y.astype(np.float64, copy=False)
+    peak = true_peak_dbfs(y64, sr)
+    if not np.isfinite(peak):
+        raise ValueError('INVALID_ARGUMENT: non-finite true peak')
+    output_gain_db = min(0.0, float(target_dbtp) - peak)
+    return y64 * 10.0 ** (output_gain_db / 20.0), output_gain_db
 
 
 def recombine_from_files(x, stem_paths, restored_map, gains_db=None):
@@ -113,9 +138,12 @@ def recombine_from_files(x, stem_paths, restored_map, gains_db=None):
     stems = {}
     rate = None
     for name in STEM_ORDER:
-        pcm, sr = decode(stem_paths[name])
+        try:
+            pcm, sr = decode(stem_paths[name])
+        except ValueError as exc:
+            raise ValueError(f'INVALID_ARGUMENT: invalid {name} PCM') from exc
         if rate is not None and rate != sr:
             raise ValueError('INVALID_ARGUMENT: mismatched stem sample rates')
         rate = sr
-        stems[name] = pcm.astype(np.float64)
+        stems[name] = pcm  # Validated and promoted to float64 by delta_recombine.
     return delta_recombine(x, stems, restored_map, gains_db)

@@ -1,14 +1,17 @@
 """Offline v6 stem contracts: quantized artifacts, authorization and native PCM."""
 from fractions import Fraction
+import sys
 
 import mr_dsp
 import numpy as np
 import pytest
 from scipy import signal
 
+from rnext.album import pcm as album_pcm
 from rnext.album.pcm import decode, write_flac24
-from rnext.dsp import multiband_expand, rust_backend
-from rnext.dsp.stem_dsp import apply_album_stem_recipes, apply_stem_recipe
+from rnext.dsp import rust_backend
+from rnext.dsp.contour import true_peak_dbfs
+from rnext.dsp.stem_dsp import apply_album_stem_recipes, apply_stem_recipe, finalize_delivery
 from rnext.dsp.stems import (STEM_ORDER, delta_recombine, from_stereo, recombine_from_files,
                              resample_audio, roundtrip_align, to_stereo)
 from rnext.tools import diagnosis
@@ -19,7 +22,10 @@ PROFILE = {'v5_preserve': False, 'clip_diagnosis': {'hard_clip_evidence': True},
 
 
 def _render(name, pcm, recipe, sr=48000, **kwargs):
-    return apply_stem_recipe(name, pcm, sr, 24, recipe, parent_profile=PROFILE, **kwargs)
+    before = pcm.tobytes()
+    y = apply_stem_recipe(name, pcm, sr, 24, recipe, parent_profile=PROFILE, **kwargs)
+    assert pcm.tobytes() == before
+    return y
 
 
 def _separation():
@@ -48,6 +54,45 @@ def test_exact_zero_touch_and_rounded_unity_gain_are_distinct(db):
         assert details['other']['changed'] is not skipped
 
 
+def test_delivery_preserves_hot_identity_and_never_boosts_quiet_edits():
+    x, stems = _separation()
+    x[1, 0] = .99
+    y, skipped = delta_recombine(x, stems, {})
+    assert skipped and true_peak_dbfs(x, 48000) > -1.06
+    out, gain = finalize_delivery(x, y, 48000, skipped)
+    assert gain == 0.0 and np.array_equal(out, x) and out.tobytes() == x.tobytes()
+    quiet = x * .1
+    out, gain = finalize_delivery(x, quiet, 48000, False, target_dbtp=-2.)
+    assert gain == 0.0 and out.dtype == np.float64 and np.array_equal(out, quiet)
+
+
+def test_delivery_trims_intersample_peak_exactly_once():
+    sr = 48000
+    t = np.arange(sr // 4) / sr
+    x = (.95 * np.sin(2 * np.pi * 12000 * t + np.pi / 4))[:, None].astype(np.float32)
+    stems = {s: x.copy() if s == 'drums' else np.zeros_like(x) for s in STEM_ORDER}
+    y, skipped, _ = apply_album_stem_recipes(x, stems, sr, 24, {'drums': {'gain_db': 1.5}},
+                                             parent_profile=PROFILE)
+    assert not skipped and abs(y).max() < .81 and true_peak_dbfs(y, sr) > 0.
+    raw = y.copy()
+    out, gain = finalize_delivery(x, y, sr, skipped)
+    assert gain == -1.06 - true_peak_dbfs(raw, sr)
+    assert out.dtype == np.float64 and np.array_equal(out, raw * 10**(gain / 20))
+    assert np.array_equal(y, raw) and true_peak_dbfs(out, sr) <= -1.06
+    _, custom = finalize_delivery(x, raw, sr, skipped, target_dbtp=-2.)
+    assert custom == -2. - true_peak_dbfs(raw, sr)
+
+
+@pytest.mark.parametrize('sr,target', [
+    (0, -1.06), (-1, -1.06), (True, -1.06), (48000.5, -1.06), (np.nan, -1.06),
+    (48000, np.nan), (48000, np.inf), (48000, -np.inf), (48000, 0.), (48000, '0'),
+])
+def test_delivery_rejects_invalid_meter_parameters(sr, target):
+    x, _ = _separation()
+    with pytest.raises(ValueError, match='^INVALID_ARGUMENT:'):
+        finalize_delivery(x, x, sr, False, target_dbtp=target)
+
+
 def test_canonical_float64_delta_is_summed_before_adding_source():
     assert STEM_ORDER == ('bass', 'drums', 'other', 'vocals')
     x = np.array([[.1], [0.]])
@@ -74,6 +119,47 @@ def test_recombination_uses_exact_pcm24_stems_and_preserves_separator_residual(t
     expected = x.astype(np.float64) + (10.**(-1.5 / 20) * edit - stems['drums'])
     y, skipped = recombine_from_files(x, paths, {'drums': edit}, {'drums': -1.5})
     assert not skipped and np.array_equal(y, expected)
+    paths['drums'] = tmp_path / 'wrong-rate.flac'
+    write_flac24(paths['drums'], originals['drums'], 48000)
+    with pytest.raises(ValueError, match='^INVALID_ARGUMENT: mismatched stem sample rates'):
+        recombine_from_files(x, paths, {})
+
+
+@pytest.mark.parametrize('bad_value', [None, np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize('where', ['source', 'original', 'restored'])
+def test_invalid_pcm_rejected_before_identity_or_gain_only_mix(monkeypatch, bad_value, where):
+    x, stems = _separation()
+    bad = np.empty((0, 2)) if bad_value is None else x.copy()
+    if bad_value is not None:
+        bad[13, 1] = bad_value
+    restored = {}
+    if where == 'source':
+        x = bad
+    elif where == 'original':
+        stems['bass'] = bad
+    else:
+        restored['bass'] = bad
+    # Inject invalid decoder results that cannot be represented in integer FLAC.
+    monkeypatch.setattr(album_pcm, 'decode', lambda name: (stems[name], 44100))
+    paths = {name: name for name in STEM_ORDER}
+    for gains in ({}, {'bass': .5}):
+        with pytest.raises(ValueError, match='^INVALID_ARGUMENT:'):
+            delta_recombine(x, stems, restored, gains)
+        with pytest.raises(ValueError, match='^INVALID_ARGUMENT:'):
+            recombine_from_files(x, paths, restored, gains)
+        if not restored:
+            recipes = {name: {'gain_db': db} for name, db in gains.items()}
+            with pytest.raises(ValueError, match='^INVALID_ARGUMENT:'):
+                apply_album_stem_recipes(x, stems, 44100, 24, recipes, parent_profile=PROFILE)
+    for skipped in (True, False):
+        with pytest.raises(ValueError, match='^INVALID_ARGUMENT:'):
+            finalize_delivery(np.zeros_like(bad), bad, 44100, skipped)
+
+
+def test_matching_empty_arrays_are_not_an_identity_mix():
+    x = np.empty((0, 2))
+    with pytest.raises(ValueError, match='^INVALID_ARGUMENT:'):
+        delta_recombine(x, {s: x for s in STEM_ORDER}, {})
 
 
 def test_sparse_recipes_apply_gain_once_after_repair():
@@ -83,13 +169,29 @@ def test_sparse_recipes_apply_gain_once_after_repair():
     stems = {s: x.copy() for s in STEM_ORDER}
     stems['vocals'] = (.2 * np.sin(2 * np.pi * 6000 * t))[:, None]
     recipes = {'vocals': {'gain_db': 1.5, 'de_ess': {}}, 'bass': {'gain_db': -1.5}}
+    before = x.tobytes(), {s: pcm.tobytes() for s, pcm in stems.items()}
     y, skipped, details = apply_album_stem_recipes(x, stems, sr, 24, recipes, parent_profile=PROFILE)
+    assert before == (x.tobytes(), {s: pcm.tobytes() for s, pcm in stems.items()})
     vocal = _render('vocals', stems['vocals'], {'de_ess': {}})
     assert not np.array_equal(vocal, stems['vocals'])
     assert np.array_equal(_render('vocals', stems['vocals'], recipes['vocals']), 10**(.075) * vocal)
     delta = (10**(-.075) * x - x) + (10**(.075) * vocal - stems['vocals'])
     assert not skipped and np.array_equal(y, x + delta)
     assert details['vocals']['tools'] == ['de_ess'] and not details['drums']['changed']
+
+
+def test_subthreshold_album_recipes_are_byte_exact_identity():
+    sr = 48000
+    t = np.arange(sr) / sr
+    x = (.3 * np.sin(2 * np.pi * 1000 * t))[:, None].astype(np.float32)
+    x[0, 0] = -0.0
+    stems = {s: x.copy() for s in STEM_ORDER}
+    recipes = {'vocals': {'de_ess': {}}, 'bass': {'de_mud': {}}, 'other': {'de_mud': {}}}
+    before = x.tobytes()
+    y, skipped, details = apply_album_stem_recipes(x, stems, sr, 24, recipes, parent_profile=PROFILE)
+    assert skipped and y.tobytes() == before and not np.shares_memory(x, y)
+    assert all(not d['changed'] for d in details.values())
+    assert x.tobytes() == before and all(pcm.tobytes() == before for pcm in stems.values())
 
 
 @pytest.mark.parametrize('db', [-1.50001, 1.50001, np.inf, np.nan, True, '0'])
@@ -128,6 +230,26 @@ def test_preserve_has_priority_over_every_nonidentity_tool(name, recipe):
     assert skipped and y.tobytes() == x.tobytes()
 
 
+@pytest.mark.parametrize('profile', [{}, {'v5_preserve': None}, {'v5_preserve': 0},
+                                     {'v5_preserve': 'false'}, {'v5_preserve': np.bool_(False)}])
+def test_only_explicit_boolean_false_authorizes_edits(profile):
+    x, stems = _separation()
+    for recipe in ({'gain_db': 1e-17}, {'de_ess': {}}):
+        with pytest.raises(ValueError, match='^INVALID_ARGUMENT: .*v5_preserve'):
+            apply_stem_recipe('vocals', x, 48000, 24, recipe, parent_profile=profile)
+        with pytest.raises(ValueError, match='^INVALID_ARGUMENT: .*v5_preserve'):
+            apply_album_stem_recipes(x, stems, 48000, 24, {'vocals': recipe}, parent_profile=profile)
+
+
+def test_direct_identity_requires_authorization_and_returns_independent_pcm():
+    x, _ = _separation()
+    for recipe in ({}, {'gain_db': -0.}):
+        y = _render('vocals', x, recipe)
+        assert y.tobytes() == x.tobytes() and not np.shares_memory(x, y)
+        with pytest.raises(ValueError, match='^UNSUPPORTED_EDIT: v5_preserve track'):
+            apply_stem_recipe('vocals', x, 48000, 24, recipe, parent_profile={'v5_preserve': True})
+
+
 @pytest.mark.parametrize('name,recipe', [
     ('vocals', {'declip': {}}), ('vocals', {'transient_expand': {'strength': .3}}),
     ('bass', {'transient_expand': {'strength': 0.}}), ('drums', {'de_ess': {}}),
@@ -142,8 +264,10 @@ def test_unauthorized_instrument(name, recipe):
 @pytest.mark.parametrize('evidence', [False, None, 'true', 1])
 def test_parent_evidence_must_be_explicitly_true(evidence):
     for recipe in ({'declip': {}}, {'transient_expand': {'strength': .5}}):
-        profile = {'clip_diagnosis': {'hard_clip_evidence': evidence},
-                   'dynamics': {'limited_evidence': evidence}} if evidence is not None else {}
+        profile = {'v5_preserve': False}
+        if evidence is not None:
+            profile.update(clip_diagnosis={'hard_clip_evidence': evidence},
+                           dynamics={'limited_evidence': evidence})
         with pytest.raises(ValueError, match='^UNSUPPORTED_EDIT:'):
             apply_stem_recipe('drums', np.zeros((10, 1)), 48000, 24, recipe, parent_profile=profile)
 
@@ -174,24 +298,37 @@ def test_stem_local_declip_real_tuned_solver_and_clean_bypass():
     repaired = _render('drums', clipped, {'declip': {}}, sr)
     assert np.array_equal(repaired, expected) and np.max(abs(repaired)) > .25
     assert np.array_equal(repaired[~mask], clipped[~mask])
-    for backend in ('rust', 'python'):
-        assert _render('drums', clean, {'declip': {}}, sr, backend=backend).tobytes() == clean.tobytes()
-    with pytest.raises(ValueError, match='^UNSUPPORTED_EDIT: v5_tuned'):
-        _render('drums', clipped, {'declip': {}}, sr, backend='python')
+    assert _render('drums', clean, {'declip': {}}, sr).tobytes() == clean.tobytes()
     assert rust_backend.selected() == before
 
 
-@pytest.mark.parametrize('name,backend', [('drums', 'rust'), ('other', 'python')])
-def test_transient_expansion_routes_to_linked_cpu_backend(name, backend):
+@pytest.mark.parametrize('backend', ['python', 'auto', None])
+def test_no_noncanonical_backend_for_stem_edits(backend):
+    x, stems = _separation()
+    recipe = {'transient_expand': {'strength': .4}}
+    with pytest.raises(ValueError, match='^INVALID_ARGUMENT: .*backend'):
+        _render('drums', x, recipe, backend=backend)
+    with pytest.raises(ValueError, match='^INVALID_ARGUMENT: .*backend'):
+        apply_album_stem_recipes(x, stems, 48000, 24, {'drums': recipe},
+                                 parent_profile=PROFILE, backend=backend)
+
+
+def test_transient_expansion_fails_closed_without_extension(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'mr_dsp', None)
+    with pytest.raises(RuntimeError, match='mr_dsp Rust extension is not built'):
+        _render('drums', np.zeros((512, 2)), {'transient_expand': {'strength': .5}})
+
+
+@pytest.mark.parametrize('name', ['drums', 'other'])
+def test_transient_expansion_routes_to_linked_cpu_backend(name):
     sr = 16000
     t = np.arange(sr // 2) / sr
     noise = np.random.default_rng(87).normal(size=len(t))
     attack = 3 * np.exp(-(t % .144) / .017) * (noise + np.sin(440 * t))
     x = (.45 * np.tanh(.1 * noise + np.sin(2000 * t) + attack))[:, None]
-    expand = mr_dsp.transient_expand if backend == 'rust' else multiband_expand.expand
-    expected = expand(x, x, sr, strength=.5)
+    expected = mr_dsp.transient_expand(x, x, sr, strength=.5)
     assert not np.array_equal(expected, x)
-    y = _render(name, x, {'transient_expand': {'strength': .5}}, sr, backend=backend)
+    y = _render(name, x, {'transient_expand': {'strength': .5}}, sr)
     assert np.array_equal(y, expected)
     assert np.array_equal(_render(name, x, {'transient_expand': {'strength': 0.}}, sr), x)
 
@@ -210,6 +347,30 @@ def test_de_ess_linked_dynamic_band_only_residual(sr):
     assert peak > 0 and 20 * np.log10(max(residual[:3500].max(), residual[11001:].max()) / peak) <= -40
     cut = 20 * np.log10(abs(np.fft.rfft(y[:, 0])[6100] / np.fft.rfft(voice)[6100]))
     assert cut == pytest.approx(-3., abs=.01)
+
+
+@pytest.mark.parametrize('sr', [44100, 48000, 96000])
+@pytest.mark.parametrize('outside', [3499, 11001])
+def test_de_ess_rejects_equal_amplitude_stopband_tones(sr, outside):
+    t = np.arange(sr) / sr
+    x = (.3 * (np.sin(2 * np.pi * 6100 * t) + np.sin(2 * np.pi * outside * t)))[:, None]
+    y = _render('vocals', x, {'de_ess': {}}, sr)
+    residual = abs(np.fft.rfft((x - y)[:, 0]))
+    peak = residual[4500:9001].max()
+    assert np.isfinite(y).all() and peak > 0.
+    assert max(residual[:3500].max(), residual[11001:].max()) <= peak * 10**(-40 / 20)
+
+
+@pytest.mark.parametrize('sr', [44100, 48000, 96000])
+def test_de_ess_has_stable_zero_phase_impulse_response(sr):
+    # A single detector frame holds the gain constant, exposing filter phase.
+    n = round(.01 * sr)
+    x = np.zeros((n - (n % 2 == 0), 1))
+    x[len(x) // 2, 0] = .8
+    response = x - _render('vocals', x, {'de_ess': {}}, sr)
+    peak = abs(response).max()
+    assert 0 < peak < .8 and abs(response).argmax() == len(x) // 2
+    np.testing.assert_allclose(response, response[::-1], rtol=0., atol=peak * 1e-6)
 
 
 def test_de_ess_ratio_knee_and_exact_bypass():
@@ -234,7 +395,7 @@ def test_de_ess_active_gate_attack_release_and_linear_interpolation():
     x = (.4 * np.cos(2 * np.pi * 6000 * t))[:, None]
     x[20 * hop:] *= .1  # still pure sibilance, but 20 dB below p90
     y = _render('vocals', x, {'de_ess': {'max_reduction_db': 3.5}})
-    band = signal.sosfiltfilt(signal.butter(4, (4500, 9000), 'bandpass', fs=sr, output='sos'), x, axis=0)
+    band = signal.sosfiltfilt(signal.butter(6, (4500, 9000), 'bandpass', fs=sr, output='sos'), x, axis=0)
     floor = 10**(-3.5 / 20)
     attack = floor + (1 - floor) * np.exp(-np.arange(1, 21) * 10 / 3)
     release = 1 + (attack[-1] - 1) * np.exp(-np.arange(1, 21) * 10 / 40)
@@ -311,8 +472,19 @@ def test_resampling_exact_frames_and_envelope_alignment(sr, channels):
     assert abs(lag) / sr <= .0005
 
 
-def test_tail_padding_symmetric_trim_and_true_stereo_downmix():
+@pytest.mark.parametrize('sr', [44100, 48000, 96000])
+def test_roundtrip_preserves_exact_sample_zero_and_interior_impulse_positions(sr):
+    x = np.zeros((48001, 2))
+    x[0, 0], x[23001, 1] = 1., .5
+    raw = resample_audio(resample_audio(x, sr, 44100), 44100, sr)
+    if sr == 96000:
+        assert len(raw) == 48003  # Centre-trimming would advance both channels.
+    y = roundtrip_align(raw, len(x))
+    assert y.shape == x.shape and np.array_equal(abs(y).argmax(axis=0), [0, 23001])
+
+
+def test_tail_padding_tail_trim_and_true_stereo_downmix():
     x = np.arange(22, dtype=np.float64).reshape(11, 2)
-    assert np.array_equal(roundtrip_align(x, 6), x[2:8])
+    assert np.array_equal(roundtrip_align(x, 6), x[:6])
     assert np.array_equal(roundtrip_align(x, 13), np.vstack([x, np.zeros((2, 2))]))
     assert np.array_equal(from_stereo(x, 1), (x[:, :1] + x[:, 1:]) / 2)

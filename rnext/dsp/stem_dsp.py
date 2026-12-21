@@ -6,11 +6,14 @@ from collections.abc import Mapping
 import numpy as np
 from scipy import signal
 
-from rnext.dsp import mastering, multiband_expand, rust_backend
+from rnext.dsp import mastering, rust_backend
 from rnext.dsp.album_profiler import BAND_EDGES, pcm64
-from rnext.dsp.stems import STEM_ORDER, bounded_number, check_stem_map, delta_recombine, gain_factor
+from rnext.dsp.stems import (STEM_ORDER, bounded_number, check_stem_map, delta_recombine,
+                             finalize_delivery, gain_factor)
 from rnext.tools import diagnosis
 
+
+__all__ = ['apply_stem_recipe', 'apply_album_stem_recipes', 'finalize_delivery']
 
 # Low edge, high edge, minimum excess and maximum two-pass cut (dB).
 _MUD = {'bass': (160, 350, 3.0, 2.0), 'other': (220, 400, 2.5, 1.5)}
@@ -22,9 +25,21 @@ _TOOLS = {
 }
 
 
-def _check_recipe(stem, recipe, profile):
-    if profile.get('v5_preserve'):
+def _require_rust(backend):
+    if backend != 'rust':
+        raise ValueError('INVALID_ARGUMENT: stem DSP requires backend=rust')
+
+
+def _require_editable(profile):
+    if (not isinstance(profile, Mapping) or 'v5_preserve' not in profile
+            or type(profile['v5_preserve']) is not bool):
+        raise ValueError('INVALID_ARGUMENT: explicit boolean v5_preserve required')
+    if profile['v5_preserve'] is not False:
         raise ValueError('UNSUPPORTED_EDIT: v5_preserve track')
+
+
+def _check_recipe(stem, recipe, profile):
+    _require_editable(profile)
     if (stem not in STEM_ORDER or not isinstance(recipe, Mapping)
             or recipe.keys() - _TOOLS.keys() - {'gain_db'}):
         raise ValueError('INVALID_ARGUMENT: unknown stem or recipe')
@@ -50,10 +65,17 @@ def _zero_phase(sos, x):
 
 
 def _de_ess(x, sr, reduction):
+    """Apply linked gain only to the zero-phase sibilance band.
+
+    At 44.1/48/96 kHz the tightest prewarped Butterworth stop edge is
+    w=1.65678 (11 kHz at 96 kHz). Forward/backward amplitude 1/(1+w**(2N))
+    requires N >= log(99)/(2 log(w)) = 4.55 for -40 dB. Fourth order only
+    gives -35.23 dB; six is the minimum even order and gives -52.64 dB.
+    """
     high = 9000 if sr > 18000 else .99 * sr / 2
     if high <= 4500:
         return x
-    sos = signal.butter(4, (4500, high), btype='bandpass', fs=sr, output='sos')
+    sos = signal.butter(6, (4500, high), btype='bandpass', fs=sr, output='sos')
     band = _zero_phase(sos, x)
     hop = round(.010 * sr)
     starts = np.arange(0, len(x), hop)
@@ -125,7 +147,13 @@ def _de_mud(x, sr, stem, cut):
 
 
 def apply_stem_recipe(stem_name, stem_pcm, sr, bits, recipe, *, parent_profile, backend='rust'):
-    """Return one repaired [samples, channels] stem, including its requested gain."""
+    """Return one repaired [samples, channels] stem, including its requested gain.
+
+    Direct calls require explicit v5_preserve=False even for an empty recipe.
+    Identity (no tools or all bypassed, zero gain) returns an independent,
+    byte-exact copy. Use the album helper for a preserved track's no-edit path.
+    """
+    _require_rust(backend)
     gain = _check_recipe(stem_name, recipe, parent_profile)
     # Check every bound before entering a potentially expensive declip solve.
     strength = reduction = cut = 0.
@@ -139,19 +167,19 @@ def apply_stem_recipe(stem_name, stem_pcm, sr, bits, recipe, *, parent_profile, 
         limit = _MUD[stem_name][3]
         cut = bounded_number('cut_db', recipe['de_mud'].get('cut_db', limit), 0., limit)
 
-    source = y = pcm64(stem_pcm, sr)
+    try:
+        source = y = pcm64(stem_pcm, sr)
+    except ValueError as exc:
+        raise ValueError(f'INVALID_ARGUMENT: {exc}') from exc
     if 'declip' in recipe:
         mask, _ = diagnosis.clip_mask(source, sr, bits)
         if mask.any():
-            if backend != 'rust':
-                raise ValueError('UNSUPPORTED_EDIT: v5_tuned declip requires Rust')
             with rust_backend.use_backend(backend, schedule='v5_tuned'):
                 y, _ = mastering.multiscale_declip(source, sr, mask)
     if strength:
         native = rust_backend.get_backend(backend)
-        expand = multiband_expand.expand if native is None else native.transient_expand
         y = np.ascontiguousarray(y)
-        y = expand(y, y, sr, strength=strength)
+        y = native.transient_expand(y, y, sr, strength=strength)
     if reduction:
         y = _de_ess(y, sr, reduction)
     if cut:
@@ -162,7 +190,8 @@ def apply_stem_recipe(stem_name, stem_pcm, sr, bits, recipe, *, parent_profile, 
 
 
 def apply_album_stem_recipes(x, stems, sr, bits, stem_recipes, *, parent_profile, backend='rust'):
-    """Return (raw mix, all_skipped, details); delivery trim belongs to the caller."""
+    """Return (raw mix, all_skipped, details); pass the first two to finalize_delivery with x and sr."""
+    _require_rust(backend)
     check_stem_map(stems, complete=True)
     check_stem_map(stem_recipes)
     restored, gains, details = {}, {}, {}
@@ -174,11 +203,11 @@ def apply_album_stem_recipes(x, stems, sr, bits, stem_recipes, *, parent_profile
         tools = dict(recipe)
         db = gains[name] = tools.pop('gain_db', 0.0)
         gain_factor(db)
-        if db != 0.0 and parent_profile.get('v5_preserve'):
-            raise ValueError('UNSUPPORTED_EDIT: v5_preserve track')
         if tools:
             restored[name] = apply_stem_recipe(name, stems[name], sr, bits, tools,
                                                parent_profile=parent_profile, backend=backend)
+        elif db != 0.0:
+            _require_editable(parent_profile)
         changed = db != 0.0 or (name in restored and not np.array_equal(restored[name], stems[name]))
         details[name] = {'gain_db': float(db), 'tools': [tool for tool in _TOOLS if tool in tools],
                          'changed': changed}
