@@ -1,0 +1,267 @@
+{
+  "date_utc": "2026-12-21",
+  "version": "v6",
+  "stereo_safety_pin_sha256": "017e5b26407480007b443a4bb6e9cc2f2b16079e43db7e1139bb1e9b96f919c8",
+  "colab_status": {
+    "gpu": "Tesla T4",
+    "torch_version": "2.14.1+cu130",
+    "cu_cap_micro": 10000000,
+    "cu_ledger_stems_micro": 50000,
+    "cu_balance_delta_total": 0.15,
+    "cu_balance_before": 2748.7,
+    "cu_balance_after": 2748.55,
+    "async_billing_note": "Short ~2-min T4 runs (Apollo: 122.15 s) can report cu_delta=0.0 immediately on teardown because Colab decrements balance asynchronously. Total real balance drop across all live T4 pilot runs was 0.15 CU.",
+    "active_sessions_after": 0,
+    "teardown_verified": true
+  },
+  "audio_qa_summary": {
+    "model": "gpt-6.3-astra",
+    "second_critic": "skipped_quota_shield",
+    "usd_cap_micro": 2000000,
+    "live_calls": [
+      {
+        "label": "drums_0.30_modest_eq",
+        "verdict": "pass",
+        "defects": [],
+        "usd_micro": 10576,
+        "commit_outcome": "rejected_by_frozen_stereo_safety_pre_echo",
+        "pre_echo_rise_db": 0.7086,
+        "pre_echo_limit_db": 0.5
+      },
+      {
+        "label": "drums_0.22_eq_deess (pre_peak_align)",
+        "verdict": "pass",
+        "defects": [],
+        "usd_micro": 10056,
+        "commit_outcome": "rejected_by_peak_meter_mismatch_fixed_in_6cf7cd6",
+        "tp_dbfs": -0.9987453919661335
+      },
+      {
+        "label": "drums_0.22_eq_deess (final_delivered)",
+        "verdict": "pass",
+        "defects": [],
+        "usd_micro": 10216,
+        "commit_outcome": "committed_and_published",
+        "tp_dbfs": -1.1212549735831419
+      }
+    ],
+    "estimated_usd_micro": 30848,
+    "exposure_usd_micro": 221184,
+    "within_2usd_cap": true
+  },
+  "pinned_runtime_models": {
+    "bs_roformer": {
+      "size_bytes": 639331213,
+      "sha256": "5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa",
+      "license_status": "approved",
+      "approved_scope": "private_noncommercial_personal",
+      "redistributable": false
+    },
+    "htdemucs_ft_drums": {
+      "size_bytes": 84025440,
+      "sha256": "2c85ab3c62dd6edd8e0b965e38b16fd1cdde357cc25de6b6bc9ce7c83f60925f",
+      "format": "safetensors",
+      "license_status": "approved",
+      "approved_scope": "private_noncommercial_personal",
+      "redistributable": false
+    },
+    "htdemucs_ft_bass": {
+      "size_bytes": 84025440,
+      "sha256": "5b01a97567ae9a3178a6236fb520251045c03eb8834bc8c24a4eec11d6c8fb56",
+      "format": "safetensors",
+      "license_status": "approved",
+      "approved_scope": "private_noncommercial_personal",
+      "redistributable": false
+    },
+    "htdemucs_ft_other": {
+      "size_bytes": 84025440,
+      "sha256": "a241863551f30d01c42bd7b97da40839922ead3acb0f1fcab25682f55b4eeb59",
+      "format": "safetensors",
+      "license_status": "approved",
+      "approved_scope": "private_noncommercial_personal",
+      "redistributable": false
+    },
+    "apollo": {
+      "size_bytes": 66541845,
+      "sha256": "99d9af7f1ff20e63c393035513a655392818d66b4d7fc23d658175c1f15e8d76",
+      "config_sha256": "27a428650ede81dc77cefee56f196d4e9f8ab169fb481178eb282192ac98bf91",
+      "license": "CC-BY-SA-4.0",
+      "license_status": "approved",
+      "approved_scope": "private_noncommercial_personal",
+      "redistributable": false
+    }
+  },
+  "pilot_track": "Thousand Foot Krutch - Courtesy Call",
+  "comparison_metrics": {
+    "orig_cd": {
+      "dr14": 5.1546,
+      "crest_db": 9.6681,
+      "active_crest_db": 9.0937,
+      "lufs": -7.5989,
+      "tp_dbfs": 1.3372,
+      "hf_16_20k_vs_1_10k_db": -17.489
+    },
+    "v51_stereo_sum": {
+      "dr14": 6.1058,
+      "crest_db": 10.6162,
+      "active_crest_db": 10.042,
+      "lufs": -10.9964,
+      "tp_dbfs": -1.1198,
+      "hf_16_20k_vs_1_10k_db": -17.482
+    },
+    "v6_stems_delivered": {
+      "dr14": 6.5498,
+      "crest_db": 11.2065,
+      "active_crest_db": 10.6233,
+      "lufs": -11.1203,
+      "tp_dbfs": -1.1213,
+      "hf_16_20k_vs_1_10k_db": -17.382
+    },
+    "mp3_128k_source": {
+      "dr14": 5.8778,
+      "crest_db": 10.3881,
+      "active_crest_db": 9.8156,
+      "lufs": -7.9895,
+      "tp_dbfs": 1.1068,
+      "hf_16_20k_vs_1_10k_db": -24.122
+    },
+    "apollo_128k_companion": {
+      "dr14": 6.9524,
+      "crest_db": 11.6137,
+      "active_crest_db": 11.0502,
+      "lufs": -10.4531,
+      "tp_dbfs": -1.06,
+      "hf_16_20k_vs_1_10k_db": -19.438
+    }
+  },
+  "stem_pilot": {
+    "mode": "roformer_htdemucs",
+    "residual_rms_db": -33.9454,
+    "stem_scales": {
+      "bass": 1.0,
+      "drums": 0.702996,
+      "other": 1.0,
+      "vocals": 1.0
+    },
+    "stem_recipes": {
+      "drums": {
+        "transient_expand": {
+          "strength": 0.22
+        }
+      },
+      "bass": {
+        "de_mud": {
+          "cut_db": 1.5
+        }
+      },
+      "other": {
+        "de_mud": {
+          "cut_db": 1.0
+        }
+      },
+      "vocals": {
+        "de_ess": {
+          "max_reduction_db": 2.5
+        }
+      }
+    },
+    "candidate_id": "f8dcffa1911bd80d2143db885e6acf3d",
+    "candidate_sha256": "410a226f1aa97faa7d427fb055998cc9a9948bbac0bc45b790b788aedbadc8d2",
+    "anti_hallucination": {
+      "passed": true,
+      "mode": "stem",
+      "lag_ms": -0.000588,
+      "onset_r": 0.996411,
+      "chroma_cos": 0.999802,
+      "obs_band_rms_db": 0.009397,
+      "corr_delta": 0.008798
+    },
+    "stereo_safety": {
+      "passed": true,
+      "violations": [],
+      "pre_echo_rise_db": 0.3974,
+      "lr_corr_drift_vs_clean": 0.0088,
+      "ild_drift_vs_clean_db": 0.0096,
+      "itd_drift_samples": 0.000635,
+      "phase_coherence_drift_vs_clean": 0.0096,
+      "unchanged_band_max_drift_db": 0.417
+    },
+    "metrics": {
+      "dr14_delta": 1.3953,
+      "crest_delta": 1.5384,
+      "tp_dbfs": -1.1213,
+      "spectral_drift_db": 0.4312,
+      "corr_delta": 0.0088,
+      "side_delta": -0.0044,
+      "pumping_p95_db": 0.3431,
+      "clips": 0
+    },
+    "commit": {
+      "processed": 1,
+      "tracks": 1,
+      "new_edge_clicks": 0,
+      "album_gain_db": 0.0,
+      "max_tp_dbtp": -1.06,
+      "arc_drift_lu": 0.0,
+      "synced_lyrics": 1,
+      "verified_files_local": 9,
+      "local_digest": "203746eb637ab711dea7c765d30bbfffb61fad1c15dcb295e0f6986359085856"
+    },
+    "rejected_high_dr_reference": {
+      "label": "drums_0.30_modest_eq",
+      "dr14": 7.363,
+      "astra_verdict": "pass",
+      "rejected_by": "frozen stereo_safety pre_echo_rise_db=0.7086 > 0.50"
+    }
+  },
+  "apollo_pilot": {
+    "elapsed_s": 122.152,
+    "source_sha256": "5a1a644f246072472cead691d502c63d1273f7705f7917b180e423fb6387751e",
+    "candidate_sha256": "3209fe5d8981876a76912ded7c0ed4afe1f5adf642c06075b76557bf2ba2b1bc",
+    "sidecar_sha256": "c221e1344b7e7ba8ca7b98d8206748d7a491f33ea74ed5b4082b4ee3313e65fe",
+    "output_gain_db": -2.6799,
+    "hf_recovered_db": 4.684,
+    "vorbis_tags_verified": 7,
+    "anti_hallucination": {
+      "passed": true,
+      "mode": "apollo",
+      "lag_ms": -0.000695,
+      "onset_r": 0.998406,
+      "chroma_cos": 0.999921,
+      "obs_band_rms_db": 0.007343,
+      "corr_delta": 0.000155
+    }
+  },
+  "drive_delivery": {
+    "album_uri": "gdrive:Music/Albums/Thousand Foot Krutch - Courtesy Call (v6 Pilot)",
+    "album_verified_files": 16,
+    "album_rclone_differences": 0,
+    "abx_key_excluded_from_drive": true,
+    "album_inventory": [
+      {"path": "001 - Courtesy Call.flac", "size_bytes": 51096148, "md5": "e15177b9fbcb245daa8cf9bb609435a2"},
+      {"path": "001 - Courtesy Call.lrc", "size_bytes": 2808, "md5": "2635d7787e2fc9df71ae83d12db753ac"},
+      {"path": "SHA256SUMS", "size_bytes": 688, "md5": "83c1a66e57c2fc40760ac404459080f6"},
+      {"path": "abx-v6-vs-v51/A.flac", "size_bytes": 4119235, "md5": "a1da3bd1fe77cf31f5cea299b20673cc"},
+      {"path": "abx-v6-vs-v51/B.flac", "size_bytes": 4117500, "md5": "48ea57b912a8f1845e6b111c1bc6b9c9"},
+      {"path": "abx-v6-vs-v51/README.txt", "size_bytes": 454, "md5": "82e19a46bf75cc8c0a5e331b3e6d95ce"},
+      {"path": "abx-v6-vs-v51/X.flac", "size_bytes": 4119235, "md5": "a1da3bd1fe77cf31f5cea299b20673cc"},
+      {"path": "abx-v6-vs-v51/orig_ref.flac", "size_bytes": 4117569, "md5": "5669fa320577ed6fd0b8e9e76d9323d7"},
+      {"path": "listening/001/A.wav", "size_bytes": 2646068, "md5": "adadd1d4e1530712b1d5b305d0c7e731"},
+      {"path": "listening/001/B.wav", "size_bytes": 2646068, "md5": "2e4112bdee456b8acfe2f6ebe5f72bc9"},
+      {"path": "listening/001/X.wav", "size_bytes": 2646068, "md5": "b500eab0dd9193dd16cbf962a90a893c"},
+      {"path": "listening/001/spectrum.png", "size_bytes": 1370691, "md5": "abb607d14877fe2a8ef824d9abf028ce"},
+      {"path": "previews/courtesy_call_128k.apollo_rescue.flac", "size_bytes": 50792275, "md5": "83a8923a89f19394b80e920bca87fb67"},
+      {"path": "previews/courtesy_call_128k.apollo_rescue.sidecar.json", "size_bytes": 1650, "md5": "2ff0453be45b8fcda442a00a94596ed6"},
+      {"path": "report.html", "size_bytes": 12425006, "md5": "0c5400fdd5530270797f451215859f8b"},
+      {"path": "report.json", "size_bytes": 21373, "md5": "afa33f6d5feba0fc791621417c55a22e"}
+    ],
+    "phone_ready_uri": "gdrive:Music/Phone-Ready",
+    "phone_ready_verified_files": 2,
+    "phone_ready_rclone_differences": 0,
+    "phone_ready_inventory": [
+      {"path": "Thousand Foot Krutch - Courtesy Call (v6).flac", "size_bytes": 51692146, "md5": "f55b67a68c30224fc157bfed526f020c", "audio_md5": "d64c8b0a8319338a0926c8adf497863b", "cover": "1400x1400 JPEG", "synced_lyrics": true},
+      {"path": "Thousand Foot Krutch - Courtesy Call (v6).lrc", "size_bytes": 2808, "md5": "2635d7787e2fc9df71ae83d12db753ac"}
+    ]
+  },
+  "adb_status": "existing v5.1 copy on handset untouched pending owner ABX listen"
+}
