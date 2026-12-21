@@ -19,17 +19,47 @@ REQUEST = "one-t4-neural-album"
 
 class _BoundedRunner:
     """Apply one wall deadline to provisioning, transfer, inference and downloads."""
-    def __init__(self, pending, cap, runner):
+    def __init__(self, pending, cap, runner, *, reserve=None):
         # In the v4 CLI an explicit --colab-cu budget is the opt-in.
         self.colab = ColabPlugin(enable_colab=cap > 0, cu_cap_micro=cap).runner
         self.pending = pending
         self.cap = cap / 1e6
         self.runner = runner
+        self.reserve = reserve
         self.deadline = None
         self.rate = None
         self.attempted = False
-        self.stopped = False
+        self.shutdown_confirmed = False
         self.history = []
+
+    def _arm_new(self, cmd):
+        if self.pending.exists():
+            raise TeardownError("previous Colab allocation still pending")
+        record = dict(session=cmd[7], config=cmd[2], auth=cmd[4])
+        temp = self.pending.with_suffix(".part")
+        with temp.open("w") as handle:
+            handle.write(canonical(record))
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp.replace(self.pending)
+        try:
+            sync_dir(self.pending.parent)
+            # Even a zero-settled row counts as exposure. Reserve only after
+            # local preparation, both probes and the durable marker succeeded.
+            if self.reserve is not None:
+                self.reserve()
+        except BaseException:
+            # The outbound command hasn't run. Do not recover a fictitious VM.
+            self.pending.unlink(missing_ok=True)
+            sync_dir(self.pending.parent)
+            raise
+        self.attempted = True
+
+    def confirm_shutdown(self):
+        """Retire the marker only after stop and a clean server-side listing."""
+        self.pending.unlink(missing_ok=True)
+        sync_dir(self.pending.parent)
+        self.shutdown_confirmed = True
 
     def _usage(self, text):
         match = re.search(r"Usage rate:\s*([0-9]+(?:[.][0-9]+)?)/hr", text)
@@ -46,17 +76,6 @@ class _BoundedRunner:
         if verb == "new":
             if self.attempted or cmd[-2:] != ["--gpu", "T4"]:
                 raise colab.ColabError("only one T4 allocation is permitted")
-            self.attempted = True
-            record = dict(session=cmd[7], config=cmd[2], auth=cmd[4])
-            if self.pending.exists():
-                raise TeardownError("previous Colab allocation still pending")
-            temp = self.pending.with_suffix(".part")
-            with temp.open("w") as handle:
-                handle.write(canonical(record))
-                handle.flush()
-                os.fsync(handle.fileno())
-            temp.replace(self.pending)
-            sync_dir(self.pending.parent)
             self.started = time.monotonic()
             # Conservative initial envelope until the server reports a rate.
             self.deadline = self.started + min(720., self.cap * 3600 / 40 * .8)
@@ -70,6 +89,8 @@ class _BoundedRunner:
                 # Leave room for the rate probe (90 s) and stop (120 s) even
                 # when provisioning stalls before the rate is known.
                 limit = min(limit, self.cap * 3600 / 40 - 90. - 120.)
+        if verb == 'new':
+            self._arm_new(cmd)
         proc = self.runner(cmd, **kwargs, timeout=limit, stdin=subprocess.DEVNULL)
         if verb == "new" and proc.returncode == 0:
             probe = self.runner([*cmd[:5], "usage"], **kwargs, timeout=90, stdin=subprocess.DEVNULL)
@@ -82,8 +103,6 @@ class _BoundedRunner:
             self.deadline = min(self.deadline, self.started + self.cap * 3600 / self.rate - 120.)
             if self.deadline <= time.monotonic():
                 raise colab.ColabError("reported burn rate exceeds time budget")
-        if verb == "stop":
-            self.stopped = True
         return proc
 
 
@@ -119,10 +138,8 @@ def _verify_v6_files(job, output, report, expected):
 def _v6_receipt(guard, config, source_hash, model_pins, binding, allocation):
     colab = guard.colab
     result = colab.run_colab_job(config, runner=guard)
-    if result.sessions_clean_after is not True:
+    if result.sessions_clean_after is not True or not guard.shutdown_confirmed:
         raise TeardownError('missing Colab shutdown confirmation')
-    guard.pending.unlink(missing_ok=True)
-    sync_dir(guard.pending.parent)
     delta = result.manifest['cu_delta']
     if type(delta) not in (float, int) or not math.isfinite(delta):
         raise BudgetExceeded('invalid CU charge')
@@ -166,10 +183,12 @@ def run_v6_task(state: State, scope, request_key, source, output, *, task, job_c
         output = safe_path(Path(output).absolute())
         if job is not None:
             job.guard(output, output=True)
-            track = next((track for track in job.tracks if track.path == str(source)), None)
-            if track is None:
+            matches = [t for t in job.tracks if t.path == str(source)]
+            if len(matches) != 1:
                 raise ValueError('PATH_FORBIDDEN')
+            track = matches[0]
             job.verify(track.path, track.sha256)
+            track_id = track.track_id
             digest = track.sha256
 
         from rnext.cloud import v6_worker
@@ -181,8 +200,11 @@ def run_v6_task(state: State, scope, request_key, source, output, *, task, job_c
         for name in names:
             safe_path(output / name)
         if job is None:
+            # Plain State has no sealed track table. Distinguish identical
+            # files without retaining a machine path in the receipt.
+            track_id = fingerprint(str(source))
             digest = sha256_file(source)
-        binding = fingerprint([task, digest, options, model_pins, max_alloc_cu_micro])
+        binding = fingerprint([task, track_id, digest, options, model_pins, max_alloc_cu_micro])
         state.pin(scope, 'v6_cu_cap_micro', job_cu_cap_micro)
         answers = state.answers(scope, 'CU')
         # A previous crash, delayed charge or overrun blocks even a different
@@ -200,27 +222,32 @@ def run_v6_task(state: State, scope, request_key, source, output, *, task, job_c
         if any((output / name).exists() for name in (*names, 'worker_report.json', 'manifest.json')):
             raise FileExistsError('v6 requires a fresh request directory')
 
-        guard = _BoundedRunner(pending, max_alloc_cu_micro, runner)
+        def reserve():
+            # BEGIN IMMEDIATE rechecks the cumulative cap after preflight.
+            prior = state.reserve(scope, 'CU', request_key, max_alloc_cu_micro, job_cu_cap_micro)
+            if prior is not None:
+                raise BudgetExceeded('CU request already reserved')
+
+        guard = _BoundedRunner(pending, max_alloc_cu_micro, runner, reserve=reserve)
         colab = guard.colab
-        auth = colab.resolve_colab_auth('auto')
-        if not colab.check_active_sessions(auth=auth, runner=guard)[0]:
-            raise colab.ColabError('colab_busy')
-        balance = colab.query_compute_units(auth=auth, runner=guard)
-        if not math.isfinite(balance) or balance < guard.cap:
-            raise colab.ColabError('low_balance')
-        config = colab.ColabJobConfig(
-            input_path=source, out_dir=output, task=task, gpu='T4', auth=auth,
-            session=f'mr6-{fingerprint([scope, request_key])[:16]}', timeout_s=240,
-            min_cu=guard.cap, extra_options=options, session_root=root)
-        # The earlier exposure check avoids a needless probe. BEGIN IMMEDIATE
-        # in State.reserve is the actual authorization point, including retries.
-        prior = state.reserve(scope, 'CU', request_key, max_alloc_cu_micro, job_cu_cap_micro)
-        if prior is not None:
-            raise BudgetExceeded('CU request already reserved')
         try:
+            auth = colab.resolve_colab_auth('auto')
+            if not colab.check_active_sessions(auth=auth, runner=guard)[0]:
+                raise colab.ColabError('colab_busy')
+            balance = colab.query_compute_units(auth=auth, runner=guard)
+            if not math.isfinite(balance) or balance < guard.cap:
+                raise colab.ColabError('low_balance')
+            config = colab.ColabJobConfig(
+                input_path=source, out_dir=output, task=task, gpu='T4', auth=auth,
+                session=f'mr6-{fingerprint([scope, request_key])[:16]}', timeout_s=240,
+                min_cu=guard.cap, extra_options=options, session_root=root)
             report = _v6_receipt(guard, config, digest, model_pins, binding, max_alloc_cu_micro)
             _verify_v6_files(job, output, report, names)
         except Exception as exc:
+            if not guard.attempted:
+                # No reservation exists for this attempt; the same key is retryable.
+                error = BudgetExceeded if isinstance(exc, BudgetExceeded) else colab.ColabError
+                raise error(f'NOT_ALLOCATED (0 CU): {exc}') from exc
             state.settle(scope, 'CU', request_key, None, dict(status='failed', reason=type(exc).__name__))
             raise
         finally:

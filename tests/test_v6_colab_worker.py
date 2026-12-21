@@ -2,6 +2,7 @@
 import ast
 from dataclasses import replace
 import hashlib
+import importlib.metadata
 import json
 from pathlib import Path
 import pickle
@@ -112,7 +113,10 @@ def test_registered_single_track_pack_imports_without_repository(tmp_path, sourc
         assert set(pack.namelist()) == {
             'audio/001.wav', 'rnext/__init__.py', 'rnext/features.py', 'rnext/album/pcm.py',
             'rnext/cloud/metrics.py', 'rnext/cloud/model_manifest.py', 'rnext/cloud/v6_worker.py',
-            'rnext/dsp/anti_hallucination.py', 'rnext/dsp/stereo_safety.py'}
+            'rnext/dsp/anti_hallucination.py', 'rnext/dsp/stereo_safety.py', 'rnext/dsp/stems.py',
+            'rnext/dsp/mastering.py', 'rnext/dsp/contour.py', 'rnext/dsp/rust_backend.py',
+            'rnext/dsp/clip_detector.py', 'rnext/dsp/declip_methods.py', 'rnext/dsp/declip.py',
+            'rnext/dsp/sparse.py'}
         assert pack.read('audio/001.wav') == source.read_bytes()
         pack.extractall(tmp_path / 'vm')
     code = """
@@ -120,7 +124,11 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path.cwd()))
 from rnext.cloud import v6_worker
+from rnext.dsp import stems
 assert Path(v6_worker.__file__).is_relative_to(Path.cwd())
+assert Path(stems.__file__).is_relative_to(Path.cwd())
+for name in ('resample_audio', 'roundtrip_align', 'to_stereo', 'from_stereo'):
+    assert getattr(v6_worker, name) is getattr(stems, name)
 assert 'torch' not in sys.modules
 """
     subprocess.run([sys.executable, '-I', '-c', code], cwd=tmp_path / 'vm', check=True)
@@ -196,6 +204,106 @@ def test_last_required_model_blocks_every_parser_and_loader(tmp_path, models, so
     with pytest.raises(ValueError, match=code):
         v6.run_task(STEM, source, tmp_path / 'out', model_dir=models, prepare=pytest.fail)
     assert json.loads((tmp_path / 'out/worker_report.json').read_text()) == dict(task=STEM, status='failed', error=code)
+
+
+class OfflineProvision:
+    """A VM with no packages installed until the mocked pip command requests them."""
+    msst_revision = 'aef04b2e52fb3beaf25e333199f5a7236e628e7b'
+
+    def __init__(self, monkeypatch):
+        self.commands = []
+        self.installed = {}
+        version = importlib.metadata.version
+        monkeypatch.setattr(importlib.metadata, 'version', lambda name: (
+            self.installed[name] if name in self.installed else version(name)))
+
+    def run(self, cmd, *, check):
+        assert check
+        self.commands.append(cmd)
+        if 'pip' in cmd:
+            for pin in cmd[cmd.index('install')+1:]:
+                if not pin.startswith('-'):
+                    name, version = pin.split('==')
+                    self.installed[name] = version
+        else:
+            assert cmd[0] == 'git'
+
+    def check_output(self, cmd, *, text):
+        assert text and cmd[-2] == 'rev-parse'
+        self.commands.append(cmd)
+        if cmd[-1] == 'HEAD':
+            return self.msst_revision
+        assert cmd[-1] == 'FETCH_HEAD'
+        return pins.RUNTIME_CONFIGS['apollo'].url.split('/')[-3]
+
+
+@pytest.mark.parametrize('roles', [v6.MODES['roformer_htdemucs'], v6.MODES['htdemucs_only'], ('mel_band_roformer',)])
+def test_clean_vm_provisions_and_imports_only_required_stem_classes(tmp_path, monkeypatch, models, roles):
+    setup = OfflineProvision(monkeypatch)
+    monkeypatch.setattr(worker, 'subprocess', setup)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    worker._prepare_v6_runtime(tmp_path, roles)
+    need_roformer = roles != ('htdemucs',)
+    need_demucs = any(role.startswith('htdemucs') for role in roles)
+    if need_demucs:
+        assert setup.installed['demucs'] == '4.0.1'
+    else:
+        assert 'demucs' not in setup.installed
+    if need_roformer:
+        assert setup.installed['beartype'] == '0.14.1'
+        assert setup.installed['rotary_embedding_torch'] == '0.3.5'
+        assert {'einops', 'librosa', 'ml_collections', 'omegaconf'} <= setup.installed.keys()
+        assert setup.commands[0][:2] == ['git', 'clone']
+        assert setup.commands[1][-2:] == ['rev-parse', 'HEAD']
+        assert sys.path[0] == str(tmp_path / 'msst') == setup.commands[0][-1]
+    else:
+        assert not any(cmd[0] == 'git' for cmd in setup.commands)
+        assert 'beartype' not in setup.installed
+
+    # Exercise the actual lazy imports and strict state-dict adapter, not a
+    # pretrained loader or an injected separator implementation.
+    loads = []
+
+    class Model:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def load_state_dict(self, weights, *, strict):
+            assert strict is True
+            loads.append((self.kwargs, weights))
+
+        def eval(self):
+            return self
+
+        def to(self, device):
+            assert device == 'cuda'
+
+    cuda = SimpleNamespace(is_available=lambda: True, get_device_name=lambda n: 'T4')
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(cuda=cuda, load=pytest.fail, __version__='fixture',
+                                                             inference_mode=lambda: lambda fn: fn))
+    if need_demucs:
+        monkeypatch.setitem(sys.modules, 'demucs.htdemucs', SimpleNamespace(HTDemucs=Model))
+    if need_roformer:
+        cls = 'BSRoformer' if 'bs_roformer' in roles else 'MelBandRoformer'
+        monkeypatch.setitem(sys.modules, 'models.bs_roformer', SimpleNamespace(**{cls: Model}))
+    backend = v6._CudaBackend()
+    for role in roles:
+        backend.load_model(role, {'model': {'stereo': True}}, {'state_dict': role})
+    assert [weight for _, weight in loads] == list(roles)
+    for params, role in loads:
+        assert ('sources' in params) == role.startswith('htdemucs')
+
+
+def test_bad_msst_revision_or_installed_version_never_enters_import_path(tmp_path, models, monkeypatch):
+    setup = OfflineProvision(monkeypatch)
+    monkeypatch.setattr(worker, 'subprocess', setup)
+    setup.msst_revision = '0' * 40
+    with pytest.raises(RuntimeError, match='unexpected BS-RoFormer source revision'):
+        worker._prepare_v6_runtime(tmp_path, v6.MODES['roformer_htdemucs'])
+    assert not setup.installed and str(tmp_path / 'msst') not in sys.path
+    monkeypatch.setattr(importlib.metadata, 'version', lambda name: '0.0')
+    with pytest.raises(RuntimeError, match='unexpected installed version of demucs'):
+        worker._prepare_v6_runtime(tmp_path, v6.MODES['htdemucs_only'])
 
 
 def test_vm_refuses_different_apollo_source_before_checkout(tmp_path, monkeypatch):
@@ -372,9 +480,10 @@ class OfflineCLI:
         self.models = models
         self.active = self.stuck = False
         self.balance, self.charge = 5., .5
+        self.second_balance = None
         self.calls = []
         self.backend = Backend()
-        self.provision = []
+        self.provision = OfflineProvision(monkeypatch)
         monkeypatch.setenv('MR_COLAB_AUTH', 'adc')
         monkeypatch.setattr(runner, 'find_colab_bin', lambda *args: 'offline-colab')
         monkeypatch.setattr(runner, 'TRANSFER_BYTES', 8192)
@@ -400,9 +509,7 @@ class OfflineCLI:
         namespace = {}
         exec(compile(tree, '<packed worker>', 'exec'), namespace)
         namespace['urlretrieve'] = self.fetch
-        namespace['subprocess'] = SimpleNamespace(
-            run=lambda cmd, **kw: self.provision.append(cmd),
-            check_output=lambda cmd, **kw: pins.RUNTIME_CONFIGS['apollo'].url.split('/')[-3])
+        namespace['subprocess'] = self.provision
         namespace['TRANSFER_BYTES'] = runner.TRANSFER_BYTES
         namespace['run_worker'].__defaults__ = (self.vm,)
         exec(compile(ast.Module(body=[entry], type_ignores=[]), '<entry>', 'exec'), namespace)
@@ -410,6 +517,8 @@ class OfflineCLI:
     def __call__(self, cmd, **kwargs):
         verb = cmd[5] if '--config' in cmd else cmd[3]
         self.calls.append(verb)
+        if '--config' in cmd and not Path(cmd[2]).parent.is_dir():
+            raise FileNotFoundError('CLI requires an existing --config parent')
         assert kwargs['timeout'] > 0
         text = ''
         if verb == 'sessions':
@@ -423,6 +532,8 @@ class OfflineCLI:
             self.vm.mkdir()
             self.active = True
         elif verb == 'usage':
+            if self.second_balance is not None and self.calls.count('usage') == 2:
+                self.balance = self.second_balance
             text = f'Current balance: {self.balance} compute units\nUsage rate: 40/hr\nActive assignments: {int(self.active)}'
         elif verb == 'upload':
             shutil.copyfile(cmd[-2], self.vm / Path(cmd[-1]).name)
@@ -462,12 +573,14 @@ def test_packed_e2e_partial_deadline_cumulative_cap_recovery_and_replay(tmp_path
         assert cli.calls[:3] == ['sessions', 'stop', 'sessions']
         assert cli.calls[-3:] == ['stop', 'sessions', 'usage']
         assert cli.calls.count('new') == cli.calls.count('exec') == 1
-        checkouts = [cmd for cmd in cli.provision if 'checkout' in cmd]
+        checkouts = [cmd for cmd in cli.provision.commands if 'checkout' in cmd]
         if task == APOLLO:
             assert len(checkouts) == 1 and checkouts[0][-3:] == [pins.RUNTIME_CONFIGS['apollo'].url.split('/')[-3],
                                                                '--', 'look2hear']
         else:
             assert not checkouts
+            assert cli.provision.installed['demucs'] == '4.0.1'
+            assert any(cmd[-2:] == ['rev-parse', 'HEAD'] for cmd in cli.provision.commands)
         assert cli.calls.count('upload') > 2 and cli.calls.count('download') > len(report['files']) + 1
         assert not cli.pending.exists() and not cli.active
         assert report['status'] == 'gpu' and report['cu_micro'] == 500000
@@ -514,6 +627,7 @@ def test_atomic_reservation_rechecks_cap_after_balance_probe(tmp_path, source, c
         with pytest.raises(BudgetExceeded, match='exceeds limit'):
             cli.run(state, source)
         assert state.exposure('job', 'CU') == 5*CU and 'new' not in cli.calls
+        assert not cli.pending.exists() and 'stop' not in cli.calls
 
 
 def test_legacy_cli_cannot_bypass_v6_ledger(tmp_path, source, cli):
@@ -529,6 +643,57 @@ def test_low_partial_balance_does_not_reserve(tmp_path, source, cli):
         with pytest.raises(runner.ColabError, match='low_balance'):
             cli.run(state, source)
         assert not state.exposure('job', 'CU') and 'new' not in cli.calls
+
+
+@pytest.mark.parametrize('fault', ['pack', 'second_balance', 'marker'])
+def test_known_preallocation_failure_retains_zero_and_same_request_can_retry(tmp_path, source, cli, monkeypatch, fault):
+    with State(tmp_path / 'state') as state:
+        with monkeypatch.context() as patch:
+            if fault == 'pack':
+                def reject(*args, **kwargs):
+                    raise OSError('local packing refused')
+                patch.setattr(runner, '_pack_album', reject)
+            elif fault == 'marker':
+                sync = gpu.sync_dir
+
+                def reject_marker(path):
+                    if cli.pending.exists():
+                        raise OSError('cannot sync pending marker')
+                    sync(path)
+
+                patch.setattr(gpu, 'sync_dir', reject_marker)
+            else:
+                cli.second_balance = 3.99
+            with pytest.raises(runner.ColabError, match=r'NOT_ALLOCATED \(0 CU\)'):
+                cli.run(state, source)
+        assert cli.calls.count('usage') == (1 if fault == 'pack' else 2)
+        assert 'new' not in cli.calls and 'stop' not in cli.calls and not cli.pending.exists()
+        assert state.spent('job', 'CU') == state.exposure('job', 'CU') == 0
+        assert not state.answers('job', 'CU')
+        assert not list(tmp_path.glob('mr-colab-state-*'))
+        cli.balance = 5.
+        assert cli.run(state, source)['status'] == 'gpu'
+        assert cli.calls.count('new') == 1 and state.exposure('job', 'CU') == 4*CU
+
+
+@pytest.mark.parametrize('key', ['derivative_flac', 'sidecar_json'])
+def test_host_rejects_tampered_preview_digest_after_confirmed_teardown(tmp_path, source, cli, key):
+    execute = cli.execute
+
+    def tamper(script):
+        execute(script)
+        path = cli.vm / 'mr_out/worker_report.json'
+        report = json.loads(path.read_text())
+        report['preview_sha256'][key] = '0' * 64
+        path.write_text(json.dumps(report))
+
+    cli.execute = tamper
+    with State(tmp_path / 'state') as state:
+        with pytest.raises(runner.ColabError, match='preview_sha256 mismatch'):
+            cli.run(state, source)
+        assert cli.calls[-3:] == ['stop', 'sessions', 'usage']
+        assert not cli.pending.exists() and not list(tmp_path.glob('mr-colab-state-*'))
+        assert state.spent('job', 'CU') == state.exposure('job', 'CU') == 4*CU
 
 
 @pytest.mark.parametrize('charge,stuck', [(0., False), (4.25, False), (.5, True)])
@@ -557,7 +722,11 @@ def test_worker_oom_propagates_to_teardown_and_failed_ledger(tmp_path, source, c
         failure = json.loads((cli.vm / 'mr_out/worker_report.json').read_text())
         assert failure['status'] == 'failed' and failure['error'] == 'OUT_OF_MEMORY'
         assert not cli.active and not cli.pending.exists() and 'stop' in cli.calls
+        assert cli.calls[-2:] == ['stop', 'sessions'] and not list(tmp_path.glob('mr-colab-state-*'))
         assert state.spent('job', 'CU') == 4*CU and state.answers('job', 'CU')['one']['status'] == 'failed'
+        with pytest.raises(BudgetExceeded, match='unresolved'):
+            cli.run(state, source, key='retry')
+        assert cli.calls.count('new') == 1 and state.exposure('job', 'CU') == 4*CU
 
 
 def test_recovery_even_when_disabled_and_crash_reservation_is_not_recycled(tmp_path, source, cli):
@@ -571,6 +740,28 @@ def test_recovery_even_when_disabled_and_crash_reservation_is_not_recycled(tmp_p
         with pytest.raises(BudgetExceeded, match='unresolved'):
             cli.run(state, source)
         assert 'new' not in cli.calls
+
+
+def test_duplicate_content_cannot_replay_another_track_id(tmp_path, source, cli):
+    other = tmp_path / 'duplicate' / source.name
+    other.parent.mkdir()
+    shutil.copyfile(source, other)
+    tracks = [dict(track_id=ident, path=str(path), sha256=sha256_file(path), codec='pcm_s16le',
+                   sr=44100, channels=2, bits=16, duration_s=.5)
+              for ident, path in [('first', source), ('second', other)]]
+    assert tracks[0]['sha256'] == tracks[1]['sha256']
+    with ToolState(tmp_path / 'state') as state:
+        row = state.seal(album_name='fixture', input_roots=[str(tmp_path)], dest_local=str(tmp_path / 'dest'),
+                         offline=False, drive=False, phone_serial=None, usd_cap_micro=0,
+                         allow_clean_trim=False, require_metadata=False, enable_colab=True,
+                         cu_cap_micro=8*CU, backend='python', tracks=tracks)
+        job = state.load(row['job_id'])
+        options = dict(scope=job.job_id, output=job.output('previews'))
+        receipt = cli.run(state, source, **options)
+        assert cli.run(state, source, **options) == receipt
+        with pytest.raises(ValueError, match='CU request binding mismatch'):
+            cli.run(state, other, **options)
+        assert cli.calls.count('new') == 1
 
 
 def test_sealed_authority_and_stem_sandbox(tmp_path, source, cli):

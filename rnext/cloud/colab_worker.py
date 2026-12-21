@@ -25,6 +25,12 @@ import numpy as np
 if globals().get("__package__"):
     from rnext.album.pcm import write_flac24
 
+_DEMUCS_PIN = 'demucs==4.0.1'
+_MSST_REPO = 'https://github.com/ZFTurbo/Music-Source-Separation-Training'
+_MSST_REVISION = 'aef04b2e52fb3beaf25e333199f5a7236e628e7b'
+_ROFORMER_DEPS = ('ml_collections==0.1.1', 'omegaconf==2.3.0', 'beartype==0.14.1',
+                  'rotary_embedding_torch==0.3.5', 'einops==0.8.1', 'librosa==0.10.2.post1')
+
 STEM_TASKS = ('demucs', 'bs_roformer')
 V6_TASKS = ('v6_stem_separate', 'v6_apollo_rescue')
 ALBUM_TASKS = (*STEM_TASKS, 'neural_declip', 'audiosr', *V6_TASKS)
@@ -265,11 +271,19 @@ def restore_stem(name, x, sr, *, punch_db=2.0, expand_strength=0.35):
     return expand(x, x, sr, strength=expand_strength)
 
 
+def _checkout_msst(root):
+    # The tag only narrows the clone; the expected commit authorizes imports.
+    subprocess.run(['git', 'clone', '-q', '--depth', '1', '-b', 'v1.0.12', _MSST_REPO, str(root)], check=True)
+    revision = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+    if revision != _MSST_REVISION:
+        raise RuntimeError('unexpected BS-RoFormer source revision')
+
+
 def _load_separator(task, scratch):
     """Load one four-stem model per album. Interface: [frames, 2] at model Hz."""
     torch, device = _require_cuda()
     if task == 'demucs':
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'demucs==4.0.1'], check=True)
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', _DEMUCS_PIN], check=True)
         from demucs.apply import apply_model
         from demucs.pretrained import get_model
 
@@ -288,19 +302,15 @@ def _load_separator(task, scratch):
         return model.samplerate, separate
 
     # Official four-instrument release, not a karaoke/vocal-only checkpoint.
-    repo = 'https://github.com/ZFTurbo/Music-Source-Separation-Training'
     root = scratch / 'bs-roformer'
-    subprocess.run(['git', 'clone', '-q', '--depth', '1', '-b', 'v1.0.12', repo, str(root)], check=True)
-    revision = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
-    if revision != 'aef04b2e52fb3beaf25e333199f5a7236e628e7b':
-        raise RuntimeError('unexpected BS-RoFormer source revision')
+    _checkout_msst(root)
     config_name = 'config_bs_roformer_384_8_2_485100.yaml'
     weights = 'model_bs_roformer_ep_17_sdr_9.6568.ckpt'
     for filename, digest in (
         (config_name, 'd8afb980318d0c08b9c2e24a7adc00d4f3150320c127a7e4de861800d1321939'),
         (weights, '3e9daecd70aaed5b5a0d1f861cc4d77eaa45afb3fc6301b1cf32c1be0f5868fb'),
     ):
-        urlretrieve(f'{repo}/releases/download/v1.0.12/{filename}', root / filename)
+        urlretrieve(f'{_MSST_REPO}/releases/download/v1.0.12/{filename}', root / filename)
         if _sha256(root / filename) != digest:
             raise RuntimeError(f'BS-RoFormer checksum mismatch: {filename}')
     subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'ml_collections', 'omegaconf',
@@ -571,9 +581,27 @@ def _gpu_spectral_declip(x, sr, iterations, clip_threshold=.985, n_fft=2048):
 
 def _prepare_v6_runtime(scratch, roles):
     """VM only, after all weight/config gates. Never use a floating model checkout."""
+    from importlib.metadata import version
     from importlib.util import find_spec
     import re
     from rnext.cloud import model_manifest as pins
+
+    roformer = any(role in ('bs_roformer', 'mel_band_roformer') for role in roles)
+    packages = []
+    if any(role.startswith('htdemucs') for role in roles):
+        packages.append(_DEMUCS_PIN)
+    if roformer:
+        _checkout_msst(scratch / 'msst')
+        packages.extend(_ROFORMER_DEPS)
+    if packages:
+        # Use the architecture packages only, never their pretrained loaders.
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', *packages], check=True)
+        for pin in packages:
+            package, expected = pin.split('==')
+            if version(package) != expected:
+                raise RuntimeError(f'unexpected installed version of {package}')
+    if roformer:
+        sys.path.insert(0, str(scratch / 'msst'))
 
     dependencies = {'mutagen': 'mutagen==1.47.0', 'yaml': 'PyYAML==6.0.2'}
     missing = [pkg for name, pkg in dependencies.items() if name not in sys.modules and find_spec(name) is None]
@@ -649,6 +677,8 @@ def _run_worker(cfg, content, out):
                 else:
                     meta = _restore_album(task, tracks, scratch, out, F, options)
             finally:
+                if str(scratch / 'msst') in sys.path:
+                    sys.path.remove(str(scratch / 'msst'))
                 sys.path.remove(str(scratch))
             if task not in V6_TASKS and len(tracks) == 1:
                 row = meta['tracks'][tracks[0][0]]

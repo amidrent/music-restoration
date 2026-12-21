@@ -337,6 +337,10 @@ def build_colab_job_plan(config: ColabJobConfig) -> ColabJobPlan:
             raise ColabError("keep private Colab state outside the delivery directory")
         state_dir = Path(tempfile.mkdtemp(prefix=f"mr-colab-state-{run_nonce}-", dir=config.session_root))
         session_state_path = state_dir / "sessions.json"
+    if config.task in V6_TASKS:
+        # A refused second balance check must not leave a script in out_dir
+        # that prevents a retry of the same never-allocated request.
+        worker_script_path = session_state_path.parent / 'transfer' / worker_script_path.name
     features_path = _features_module_path()
 
     colab_bin = find_colab_bin(config.colab_bin)
@@ -591,6 +595,9 @@ def _validate_v6_outputs(plan, report, source_hash, outputs):
         hashes = {key: artifacts[name]['sha256'] for key, name in files.items()}
         if index.get('stem_files') != files or index.get('stem_sha256s') != hashes:
             raise ColabError('v6 stem index mismatch')
+    elif report.get('preview_sha256') != dict(derivative_flac=artifacts[outputs[0].name]['sha256'],
+                                              sidecar_json=artifacts[outputs[1].name]['sha256']):
+        raise ColabError('Apollo preview_sha256 mismatch')
     elif (index.get('preview_kind') != 'apollo_rescue' or index.get('is_generative_preview') is not True
           or index.get('not_original_restoration') is not True or index.get('synthesized_codec_rescue') is not True
           or index.get('model_sha256') != pins.RUNTIME_MODELS['apollo'].sha256
@@ -635,7 +642,10 @@ def _pack_album(pack_path, tracks, *, task=None):
         # Namespace subpackages avoid the local cloud/drive and DSP re-exports.
         modules.extend(package / name for name in (
             'album/pcm.py', 'cloud/metrics.py', 'cloud/model_manifest.py', 'cloud/v6_worker.py',
-            'dsp/anti_hallucination.py', 'dsp/stereo_safety.py'))
+            'dsp/anti_hallucination.py', 'dsp/stereo_safety.py', 'dsp/stems.py',
+            # stems imports mastering and its native peak/clip dependencies.
+            'dsp/mastering.py', 'dsp/contour.py', 'dsp/rust_backend.py', 'dsp/clip_detector.py',
+            'dsp/declip_methods.py', 'dsp/declip.py', 'dsp/sparse.py'))
     else:
         modules.extend(sorted((package / 'dsp').glob('*.py')))
     with ZipFile(pack_path, 'x') as pack:
@@ -704,7 +714,12 @@ def _stop_and_verify(plan, runner):
         if not (stop_ok and clean):
             raise ColabError(f'could not confirm Colab session {plan.session!r} stopped; '
                              f'inspect state --config {state}')
-        shutil.rmtree(state.parent, ignore_errors=True)
+        if plan.task in V6_TASKS:
+            # The final usage query still needs --config. Clear pending now,
+            # including when the worker raised and no result will be returned.
+            runner.confirm_shutdown()
+        else:
+            shutil.rmtree(state.parent, ignore_errors=True)
 
 
 def _execute_plan(plan, pack_parts, transfer_dir, runner):
@@ -739,7 +754,7 @@ def _execute_plan(plan, pack_parts, transfer_dir, runner):
                         except (KeyError, AttributeError, TypeError) as exc:
                             raise ColabError('invalid track table in album worker report') from exc
     finally:
-        if not plan.keep_session:
+        if not plan.keep_session and (plan.task not in V6_TASKS or runner.attempted):
             _stop_and_verify(plan, runner)
     return report
 
@@ -782,7 +797,8 @@ def run_colab_job(
             # VALID_TASKS is also exposed by the legacy CLI. Registration must
             # not make that CLI an unmetered alternative to the job ledger.
             from rnext.album.gpu import _BoundedRunner
-            if not isinstance(runner, _BoundedRunner) or config.min_cu != runner.cap:
+            if (not isinstance(runner, _BoundedRunner) or runner.reserve is None
+                    or config.min_cu != runner.cap):
                 raise ColabError('v6 requires a reserved run_v6_task dispatch')
         out_dir.mkdir(parents=True, exist_ok=True)
         # Acquire task-independent atomic lock BEFORE checking existing artifacts and
@@ -901,6 +917,9 @@ def run_colab_job(
             drive_transfers=drive_transfers,
         )
     finally:
-        shutil.rmtree(transfer_dir if attempted else session_state_path.parent, ignore_errors=True)
+        keep_private_state = attempted
+        if attempted and plan.task in V6_TASKS:
+            keep_private_state = runner.attempted and not runner.shutdown_confirmed
+        shutil.rmtree(transfer_dir if keep_private_state else session_state_path.parent, ignore_errors=True)
         if lock_acquired and out_lock_path.exists():
             out_lock_path.unlink()

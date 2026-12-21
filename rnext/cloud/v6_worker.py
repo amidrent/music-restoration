@@ -6,7 +6,6 @@ Backends consume verified CPU state dictionaries, never checkpoint filenames.
 """
 from __future__ import annotations
 
-from fractions import Fraction
 import gc
 import json
 import math
@@ -19,13 +18,13 @@ from rnext import features
 from rnext.cloud import model_manifest as pins
 from rnext.cloud.metrics import sha256_file
 from rnext.dsp.anti_hallucination import anti_hallucination
+from rnext.dsp.stems import STEM_ORDER as STEMS, from_stereo, resample_audio, roundtrip_align, to_stereo
 
 MAX_TRACK_SECONDS = 1200
 MODEL_SR = 44100
 CHUNK_SECONDS = 10
 OVERLAP_SECONDS = 2
 DEMUCS_OPTIONS = dict(segment=7.8, overlap=0.25, shifts=1)
-STEMS = ('bass', 'drums', 'other', 'vocals')
 MODES = {
     'roformer_htdemucs': ('bs_roformer', 'htdemucs_ft_drums', 'htdemucs_ft_bass', 'htdemucs_ft_other'),
     'htdemucs_only': ('htdemucs',),
@@ -146,9 +145,14 @@ class _CudaBackend:
         elif role == 'bs_roformer':
             from models.bs_roformer import BSRoformer
             model = BSRoformer(**config['model'])
-        else:
+        elif role == 'mel_band_roformer':
+            from models.bs_roformer import MelBandRoformer
+            model = MelBandRoformer(**config['model'])
+        elif role.startswith('htdemucs'):
             from demucs.htdemucs import HTDemucs
             model = HTDemucs(sources=['drums', 'bass', 'other', 'vocals'])
+        else:
+            raise ValueError('unsupported model role')
         model.load_state_dict(weights.get('state_dict', weights), strict=True)
         model.eval().to('cuda')
 
@@ -173,23 +177,11 @@ class _CudaBackend:
         return infer
 
 
-def _resample(x, src_sr, target_sr):
-    from scipy.signal import resample_poly
-
-    ratio = Fraction(target_sr, src_sr).limit_denominator(1000)
-    return resample_poly(np.asarray(x, dtype=np.float64), ratio.numerator, ratio.denominator,
-                         axis=0, window=('kaiser', 5.0))
-
-
 def _native(estimate, model_shape, sr, shape):
-    if estimate.shape != model_shape or not np.isfinite(estimate).all():
+    if estimate.shape != model_shape:
         raise ValueError('invalid model estimate')
-    if shape[1] == 1:
-        estimate = estimate.mean(axis=1, keepdims=True, dtype=np.float64)
-    y = _resample(estimate, MODEL_SR, sr)
-    if len(y) < shape[0]:
-        return np.pad(y, ((0, shape[0] - len(y)), (0, 0)))
-    return y[:shape[0]]
+    y = from_stereo(np.asarray(estimate, dtype=np.float64), shape[1])
+    return roundtrip_align(resample_audio(y, MODEL_SR, sr), shape[0])
 
 
 def overlap_add(stereo, infer):
@@ -219,9 +211,7 @@ def overlap_add(stereo, infer):
 def _stage(role, x, sr, paths, backend):
     weight = pins.RUNTIME_MODELS[role]
     yaml = pins.RUNTIME_CONFIGS[weight.config_role]
-    stereo = _resample(x, sr, MODEL_SR)
-    if x.shape[1] == 1:
-        stereo = np.repeat(stereo, 2, axis=1)
+    stereo = to_stereo(resample_audio(x, sr, MODEL_SR))
     model = None
     try:
         config = pins.safe_load_yaml(paths[yaml.filename], yaml)
@@ -261,7 +251,7 @@ def _separate(x, sr, output, roles, paths, backend, metadata):
         estimates, shape = _stage(role, mix, sr, paths, backend)
         for name in tuple(estimates):
             stem = _native(estimates.pop(name), shape, sr, x.shape)
-            if role == 'bs_roformer':
+            if name == 'vocals' and role != 'htdemucs':
                 mix = x - stem  # subtract on the native grid, before PCM24 quantization
             target = output / f'{name}.flac'
             write_flac24(target, stem, sr)
