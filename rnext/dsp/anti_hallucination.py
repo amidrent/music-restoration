@@ -167,7 +167,7 @@ def _measure_mono(xm, ym, sr, upper, hop, radius):
 
 
 def anti_hallucination(x, y_delivered, sr, *, mode="stem", cutoff_hz=None, identity=False):
-    """Compare native PCM (N,), (N, 1) or (N, 2); return a JSON-ready gate report.
+    """Compare identically shaped PCM (N,), (N, 1) or (N, 2); return a JSON-ready report.
 
     ``lag_ms`` is global; each signed third-track lag independently gates delivery.
     Identity is a request to skip analysis, never a claim trusted without proof.
@@ -176,24 +176,28 @@ def anti_hallucination(x, y_delivered, sr, *, mode="stem", cutoff_hz=None, ident
     x, y = np.asarray(x), np.asarray(y_delivered)
     if any(z.ndim not in (1, 2) or (z.ndim == 2 and z.shape[1] not in (1, 2)) for z in (x, y)):
         return _report(mode, error="invalid_pcm_shape")
-    if not x.size or not y.size:
+    if x.shape != y.shape:
+        return _report(mode, error="shape_mismatch")
+    if not x.size:
         return _report(mode, error="empty_pcm")
     if any(z.dtype.kind not in "fiu" or not np.isfinite(z).all() for z in (x, y)):
         return _report(mode, error="invalid_or_nonfinite_pcm")
     if not isinstance(sr, (int, np.integer)) or sr <= 0:
         return _report(mode, error="invalid_sample_rate")
-    if identity and np.array_equal(x, y):
-        return _report(mode, skipped_identity=True)
-    x, y = (z[:, None] if z.ndim == 1 else z for z in (x, y))
-    if x.shape != y.shape:
-        return _report(mode, error="shape_mismatch")
     sr = int(sr)
-    cutoff = 16000.0 if cutoff_hz is None else cutoff_hz
-    if not isinstance(cutoff, (float, int, np.floating, np.integer)) or not np.isfinite(cutoff):
+    if cutoff_hz is not None and (
+        isinstance(cutoff_hz, (bool, np.bool_))
+        or not isinstance(cutoff_hz, (float, int, np.floating, np.integer))
+        or not np.isfinite(cutoff_hz)
+    ):
         return _report(mode, error="invalid_observed_band")
-    upper = min(cutoff, 0.9 * sr / 2)
+    upper = min(cutoff_hz or 16000.0, 0.9 * sr / 2)
     if upper <= 100:
         return _report(mode, error="invalid_observed_band")
+    if identity and np.array_equal(x, y):
+        return _report(mode, skipped_identity=True)
+    if x.ndim == 1:
+        x, y = x[:, None], y[:, None]
     hop = max(1, sr // 1000)
     radius = sr // (20 * hop)  # ±50 ms
     # Even at ±50 ms each third needs at least 3 points: a two-point |r| is always 1.

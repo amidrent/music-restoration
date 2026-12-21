@@ -49,7 +49,7 @@ def test_trim_is_level_independent_deterministic_and_read_only(mode, limits):
     assert np.array_equal(x, before[0]) and np.array_equal(y, before[1])
 
 
-@pytest.mark.parametrize("cutoff", [None, 11000])
+@pytest.mark.parametrize("cutoff", [None, 0, 11000])
 @pytest.mark.parametrize("column", [False, True])
 def test_mono_and_low_sample_rate(cutoff, column):
     x = _note()
@@ -57,6 +57,18 @@ def test_mono_and_low_sample_rate(cutoff, column):
         x = x[:, None]
     result = anti_hallucination(x, 0.75 * x, SR, cutoff_hz=cutoff)
     assert result["passed"] and result["metrics"]["corr_delta"] == 0.0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("identity", [False, True])
+def test_mono_shape_mismatch_before_normalization(reverse, identity):
+    x = _note()
+    y = x[:, None] if identity else 0.75 * x[:, None]
+    if reverse:
+        x, y = y, x
+    result = anti_hallucination(x, y, SR, identity=identity)
+    _failed(result)
+    assert result["reasons"] == ["shape_mismatch"]
 
 
 def test_identity_requires_exact_finite_nonempty_equality():
@@ -134,17 +146,50 @@ def test_candidate_cannot_hide_pitch_changes_by_lowering_its_own_activity():
     assert "chroma_cos" in result["reasons"]
 
 
-def test_one_dropped_attack_fails_onset_alone():
-    x = np.random.default_rng(62).normal(0, 0.04, 3 * SR)
-    beats = x.reshape(3, SR)
+def _dropped_attack(count):
+    beats = np.random.default_rng(62).normal(0, 0.04, (count, SR))
     attack = slice(SR // 2, SR // 2 + SR // 100)
     beats[:, attack] *= 4
     y = beats.copy()
     y[1, attack] /= 4
-    result = anti_hallucination(x, y.ravel(), SR)
+    return beats.ravel(), y.ravel()
+
+
+def test_one_dropped_attack_fails_onset_alone():
+    x, y = _dropped_attack(3)
+    result = anti_hallucination(x, y, SR)
     _failed(result)
     assert result["metrics"]["onset_r"] < 0.90
     assert result["reasons"] == ["onset_r"]
+
+
+def _apollo_only(x, y, metric):
+    stem = anti_hallucination(x, y, SR, mode="stem")
+    _failed(stem)
+    assert stem["reasons"] == [metric]
+    apollo = anti_hallucination(x, y, SR, mode="apollo")
+    assert apollo["passed"] and not apollo["skipped_identity"]
+    assert apollo["metrics"] == stem["metrics"]
+    return stem["metrics"][metric]
+
+
+def test_apollo_accepts_one_missing_attack_out_of_four():
+    x, y = _dropped_attack(4)
+    assert 0.82 <= _apollo_only(x, y, "onset_r") < 0.90
+
+
+def test_apollo_accepts_moderate_chroma_change():
+    x = _note(1000)
+    y = x + 0.6 * _note(3000)
+    assert 0.90 <= _apollo_only(x, y, "chroma_cos") < 0.97
+
+
+def test_apollo_accepts_moderate_observed_band_loss():
+    low, top = _note(500), _note(11000)
+    gain = 10 ** (-1.25 / 20)
+    # Swap levels across the 10.8 kHz band edge without changing total RMS.
+    x, y = low + gain * top, gain * low + top
+    assert 1.0 < _apollo_only(x, y, "obs_band_rms_db") <= 1.5
 
 
 def test_gain_and_unaligned_onsets_use_reference_activity():
@@ -169,7 +214,7 @@ def test_gain_and_unaligned_onsets_use_reference_activity():
 
 
 @pytest.mark.parametrize("sr, high, cutoff", [(24000, 11000, None), (24000, 11000, 11000),
-                                             (48000, 12000, 11000)])
+                                             (48000, 12000, 11000), (48000, 18000, 0)])
 def test_post_trim_power_moved_above_observed_band(sr, high, cutoff):
     low, top = _note(500, sr), _note(high, sr)
     x = low + 0.5 * top
@@ -179,8 +224,11 @@ def test_post_trim_power_moved_above_observed_band(sr, high, cutoff):
     assert result["metrics"]["g_align"] == pytest.approx(0.6)
     assert result["metrics"]["obs_band_rms_db"] == pytest.approx(6.02, abs=0.1)
     assert result["reasons"] == ["obs_band_rms_db"]
-    if sr == 48000:
+    if high == 12000:
         assert anti_hallucination(x, y, sr)["passed"]  # Includes the 12 kHz tone.
+    if cutoff == 0:
+        assert result == anti_hallucination(x, y, sr, cutoff_hz=16000)
+        assert result == anti_hallucination(x, y, sr, cutoff_hz=None)
 
 
 @pytest.mark.parametrize("side_level, apollo_pass", [(0.15, True), (0.25, False)])
@@ -215,7 +263,7 @@ def test_bad_shapes_silence_duration_and_invalid_parameters_fail_closed():
     _failed(anti_hallucination(x[:7200], x[:7200] * 0.8, 48000))  # Only 50 ms per third.
     _failed(anti_hallucination(np.zeros_like(x), np.zeros_like(x), SR))
     _failed(anti_hallucination(x, x, 0))
-    for cutoff in (100, -10, np.nan, np.inf):
+    for cutoff in (1, 100, -10, np.nan, np.inf, -np.inf, True, False, np.bool_(False), "0", []):
         _failed(anti_hallucination(x, x, SR, cutoff_hz=cutoff))
     with pytest.raises(ValueError, match="mode"):
         anti_hallucination(x, x, SR, mode="other", identity=True)
