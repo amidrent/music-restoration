@@ -1,6 +1,7 @@
-"""One optional, time-bounded T4 session per album. No model or VM retries."""
+"""Bounded T4 dispatch: one legacy album session or cumulative v6 reservations."""
 from __future__ import annotations
 
+from decimal import Decimal
 import math
 import os
 from pathlib import Path
@@ -10,7 +11,8 @@ import time
 
 from rnext.album.store import BudgetExceeded, LeaseBusy, State, canonical, exclusive, fingerprint, sync_dir
 from rnext.cloud.metrics import sha256_file
-from rnext.plugins.colab import MAX_CU_MICRO, MIN_CU_MICRO, ColabPlugin, TeardownError, recover
+from rnext.plugins.colab import (MAX_CU_MICRO, MIN_ALLOC_RESERVE, MIN_CU_MICRO, ColabPlugin,
+                                 PluginDisabled, TeardownError, recover)
 
 REQUEST = "one-t4-neural-album"
 
@@ -64,6 +66,10 @@ class _BoundedRunner:
             if left <= 0:
                 raise colab.ColabError("GPU wall budget exhausted")
             limit = min(300. if verb in ("new", "exec") else 150., left)
+            if verb == 'new':
+                # Leave room for the rate probe (90 s) and stop (120 s) even
+                # when provisioning stalls before the rate is known.
+                limit = min(limit, self.cap * 3600 / 40 - 90. - 120.)
         proc = self.runner(cmd, **kwargs, timeout=limit, stdin=subprocess.DEVNULL)
         if verb == "new" and proc.returncode == 0:
             probe = self.runner([*cmd[:5], "usage"], **kwargs, timeout=90, stdin=subprocess.DEVNULL)
@@ -93,6 +99,134 @@ def recover_interrupted(*, runner=subprocess.run, lock_root=None):
     except LeaseBusy:
         # A live owner is responsible for teardown. A second job can use CPU.
         return
+
+
+def _verify_v6_files(job, output, report, expected):
+    from rnext.tools.manifest import safe_path
+
+    if set(report['files']) != set(expected):
+        raise ValueError('HASH_MISMATCH')
+    for name in expected:
+        path = safe_path(output / name)
+        digest = report['files'][name]
+        if job is not None:
+            job.verify(str(path), digest, scratch=True)
+        elif not path.is_file() or sha256_file(path) != digest:
+            raise ValueError('HASH_MISMATCH')
+    return report
+
+
+def _v6_receipt(guard, config, source_hash, model_pins, binding, allocation):
+    colab = guard.colab
+    result = colab.run_colab_job(config, runner=guard)
+    if result.sessions_clean_after is not True:
+        raise TeardownError('missing Colab shutdown confirmation')
+    guard.pending.unlink(missing_ok=True)
+    sync_dir(guard.pending.parent)
+    delta = result.manifest['cu_delta']
+    if type(delta) not in (float, int) or not math.isfinite(delta):
+        raise BudgetExceeded('invalid CU charge')
+    used = math.ceil(Decimal(str(delta)) * 1_000_000)
+    if not 0 < used <= allocation:
+        raise BudgetExceeded('unconfirmed or excessive CU charge')
+    meta = result.manifest['colab_metadata']
+    if (meta['cuda_available'] is not True or meta['source_sha256'] != source_hash
+            or meta['model_pins'] != model_pins or meta.get('mode') != config.extra_options.get('mode')):
+        raise colab.ColabError('invalid v6 result binding')
+    return dict(status='gpu', task=config.task, binding=binding, cu_delta=delta, cu_micro=used,
+                session_stopped=True, rate_cu_per_hour=guard.rate, colab_metadata=meta,
+                files={name: item['sha256'] for name, item in meta['artifacts'].items()})
+
+
+def run_v6_task(state: State, scope, request_key, source, output, *, task, job_cu_cap_micro,
+                max_alloc_cu_micro, extra_options=None, runner=subprocess.run, lock_root=None):
+    """Reserve one T4 request. Only a verified, metered receipt may be replayed.
+
+    For plain State the explicit job cap is the opt-in. ToolState also requires
+    the sealed job's online opt-in, cap, source digest and scratch sandbox.
+    """
+    plugin = ColabPlugin(enable_colab=True, cu_cap_micro=job_cu_cap_micro)
+    if (not plugin.enabled or type(max_alloc_cu_micro) is not int
+            or not MIN_ALLOC_RESERVE <= max_alloc_cu_micro <= job_cu_cap_micro):
+        recover_interrupted(runner=runner, lock_root=lock_root)
+        raise PluginDisabled(PluginDisabled.code)
+    root = lock_root or Path.home() / '.cache/music-restoration'
+    with exclusive(root / 'colab.lock'):
+        pending = root / 'colab-pending.json'
+        recover(pending, runner)
+        from rnext.tools.manifest import ToolState, safe_path
+        job = state.load(scope) if isinstance(state, ToolState) else None
+        if job is not None and (job.offline or not job.colab.enabled or job.cu_cap_micro != job_cu_cap_micro):
+            raise PluginDisabled(PluginDisabled.code)
+        if not isinstance(scope, str) or not scope or not isinstance(request_key, str) or not request_key:
+            raise ValueError('expected a non-empty CU scope and request key')
+        if request_key == REQUEST:
+            raise ValueError('reserved legacy CU request key')
+        source = safe_path(Path(source).absolute())
+        output = safe_path(Path(output).absolute())
+        if job is not None:
+            job.guard(output, output=True)
+            track = next((track for track in job.tracks if track.path == str(source)), None)
+            if track is None:
+                raise ValueError('PATH_FORBIDDEN')
+            job.verify(track.path, track.sha256)
+            digest = track.sha256
+
+        from rnext.cloud import v6_worker
+        options = v6_worker.validate_options(task, extra_options)
+        v6_worker.validate_source(source)
+        _, entries = v6_worker.required_models(task, options)
+        model_pins = {name: entry.sha256 for name, entry in entries.items()}
+        names = v6_worker.artifact_names(task, source)
+        for name in names:
+            safe_path(output / name)
+        if job is None:
+            digest = sha256_file(source)
+        binding = fingerprint([task, digest, options, model_pins, max_alloc_cu_micro])
+        state.pin(scope, 'v6_cu_cap_micro', job_cu_cap_micro)
+        answers = state.answers(scope, 'CU')
+        # A previous crash, delayed charge or overrun blocks even a different
+        # request key with nominal headroom remaining under the job cap.
+        if any(row.get('status') != 'gpu' or row.get('session_stopped') is not True
+               or not row.get('cu_delta') for row in answers.values()):
+            raise BudgetExceeded('unresolved CU reservation')
+        if request_key in answers:
+            prior = answers[request_key]
+            if prior.get('binding') != binding:
+                raise ValueError('CU request binding mismatch')
+            return _verify_v6_files(job, output, prior, names)
+        if state.exposure(scope, 'CU') + max_alloc_cu_micro > job_cu_cap_micro:
+            raise BudgetExceeded('CU reservation exceeds limit')
+        if any((output / name).exists() for name in (*names, 'worker_report.json', 'manifest.json')):
+            raise FileExistsError('v6 requires a fresh request directory')
+
+        guard = _BoundedRunner(pending, max_alloc_cu_micro, runner)
+        colab = guard.colab
+        auth = colab.resolve_colab_auth('auto')
+        if not colab.check_active_sessions(auth=auth, runner=guard)[0]:
+            raise colab.ColabError('colab_busy')
+        balance = colab.query_compute_units(auth=auth, runner=guard)
+        if not math.isfinite(balance) or balance < guard.cap:
+            raise colab.ColabError('low_balance')
+        config = colab.ColabJobConfig(
+            input_path=source, out_dir=output, task=task, gpu='T4', auth=auth,
+            session=f'mr6-{fingerprint([scope, request_key])[:16]}', timeout_s=240,
+            min_cu=guard.cap, extra_options=options, session_root=root)
+        # The earlier exposure check avoids a needless probe. BEGIN IMMEDIATE
+        # in State.reserve is the actual authorization point, including retries.
+        prior = state.reserve(scope, 'CU', request_key, max_alloc_cu_micro, job_cu_cap_micro)
+        if prior is not None:
+            raise BudgetExceeded('CU request already reserved')
+        try:
+            report = _v6_receipt(guard, config, digest, model_pins, binding, max_alloc_cu_micro)
+            _verify_v6_files(job, output, report, names)
+        except Exception as exc:
+            state.settle(scope, 'CU', request_key, None, dict(status='failed', reason=type(exc).__name__))
+            raise
+        finally:
+            recover(pending, runner)
+        state.settle(scope, 'CU', request_key, report['cu_micro'], report)
+        return report
 
 
 def run_neural(state: State, scope: str, source: Path, output: Path, cap: int, *,

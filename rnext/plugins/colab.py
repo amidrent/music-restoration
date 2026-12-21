@@ -8,6 +8,9 @@ import subprocess
 
 MIN_CU_MICRO = 4_000_000
 MAX_CU_MICRO = 10_000_000
+# At the initial 40 CU/hour envelope, 4 CU covers 240 s execution + 120 s stop.
+# A partial allocation must independently cover both, not borrow from the job.
+MIN_ALLOC_RESERVE = MIN_CU_MICRO
 
 
 class PluginDisabled(RuntimeError):
@@ -22,10 +25,11 @@ class ColabPlugin:
 
     enable_colab: bool = False
     cu_cap_micro: int = 0
+    offline: bool = False
 
     @property
     def enabled(self) -> bool:
-        return (self.enable_colab is True and type(self.cu_cap_micro) is int
+        return (self.enable_colab is True and self.offline is False and type(self.cu_cap_micro) is int
                 and MIN_CU_MICRO <= self.cu_cap_micro <= MAX_CU_MICRO)
 
     def _require_enabled(self):
@@ -45,6 +49,17 @@ class ColabPlugin:
         self._require_enabled()
         from rnext.cloud import colab_worker
         return colab_worker
+
+    def run_v6_task(self, state, scope, request_key, source, output, *, task, max_alloc_cu_micro,
+                    extra_options=None, runner=subprocess.run, lock_root=None):
+        """Dispatch using this job's authority; even disabled jobs must recover old leases."""
+        from rnext.album import gpu
+        if not self.enabled:
+            gpu.recover_interrupted(runner=runner, lock_root=lock_root)
+            raise PluginDisabled(PluginDisabled.code)
+        return gpu.run_v6_task(state, scope, request_key, source, output, task=task,
+                               job_cu_cap_micro=self.cu_cap_micro, max_alloc_cu_micro=max_alloc_cu_micro,
+                               extra_options=extra_options, runner=runner, lock_root=lock_root)
 
 
 def probe():

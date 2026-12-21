@@ -31,8 +31,19 @@ for name in ('runner', 'worker'):
         pass
     else:
         raise AssertionError(name)
+offline = ColabPlugin(enable_colab=True, cu_cap_micro=4_000_000, offline=True)
+assert not offline.enabled
+try:
+    offline.run_v6_task(None, 'job', 'task', None, None, task='v6_apollo_rescue',
+                        max_alloc_cu_micro=4_000_000, lock_root=Path(sys.argv[1]))
+except PluginDisabled as exc:
+    assert exc.code == 'PLUGIN_DISABLED'
+else:
+    raise AssertionError('offline dispatch')
 assert 'rnext.cloud.colab_runner' not in sys.modules
 assert 'rnext.cloud.colab_worker' not in sys.modules
+assert 'rnext.cloud.v6_worker' not in sys.modules
+assert 'torch' not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code, str(tmp_path)], check=True,
                    cwd=Path(__file__).resolve().parents[1])
@@ -57,6 +68,21 @@ def test_enabled_plugin_shares_legacy_exports(cap):
     assert ColabError is plugin.runner.ColabError
     assert run_colab_job is plugin.runner.run_colab_job
     assert plugin.worker.write_flac24 is pcm.write_flac24
+
+
+def test_colab_imports_and_v6_planning_do_not_import_torch():
+    code = """
+import sys
+from rnext.album import gpu
+from rnext.cloud import colab_runner, colab_worker, v6_worker
+from rnext.plugins.colab import ColabPlugin
+plugin = ColabPlugin(enable_colab=True, cu_cap_micro=8_000_000)
+for task in ('v6_stem_separate', 'v6_apollo_rescue'):
+    assert task in plugin.runner.VALID_TASKS
+    plugin.worker.validate_task_options(task, None)
+assert not any(name == 'torch' or name.startswith('torch.') for name in sys.modules)
+"""
+    subprocess.run([sys.executable, '-c', code], check=True, cwd=Path(__file__).resolve().parents[1])
 
 
 def test_preflight_colab_requires_opt_in_and_online_mode(monkeypatch):

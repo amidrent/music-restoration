@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from rnext.cloud.colab_worker import (
     PACK_NAME,
     TRANSFER_BYTES,
     VALID_TASKS,
+    V6_TASKS,
     join_transfer,
     render_worker_script,
     split_transfer,
@@ -178,6 +180,11 @@ class ColabJobPlan:
     drive_subpath: str | None = None
     keep_session: bool = False
 
+    @property
+    def output_names(self) -> tuple[str, ...]:
+        """Only download targets chosen by the local planner, not by the VM."""
+        return tuple(Path(s.cmd[-1]).name for s in self.steps if s.stage == 'download_audio')
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "task": self.task,
@@ -187,6 +194,7 @@ class ColabJobPlan:
             "input_name": Path(self.input_path).name,
             "output_filename": self.output_filename,
             "tracks": [{"input": p.name, "output": name} for p, name in self.tracks],
+            **({"output_names": list(self.output_names)} if self.task in V6_TASKS else {}),
             "out_dir": self.out_dir,
             "keep_session": self.keep_session,
             "drive_subpath": self.drive_subpath,
@@ -272,11 +280,25 @@ def build_colab_job_plan(config: ColabJobConfig) -> ColabJobPlan:
                 or not math.isfinite(config.min_cu) or config.min_cu < 0):
             raise ColabError(f"min_cu must be a finite non-negative number, got {config.min_cu!r}")
 
-    input_path = Path(config.input_path).expanduser().resolve()
+    input_path = Path(config.input_path).expanduser()
+    out_dir = Path(config.out_dir).expanduser()
     album_job = config.task in ALBUM_TASKS
     if album_job and config.keep_session:
         raise ColabError('album restoration requires verified teardown')
-    if input_path.is_dir() and album_job:
+    if config.task in V6_TASKS:
+        from rnext.cloud.v6_worker import artifact_names, validate_source
+        from rnext.tools.manifest import safe_path
+        if config.drive_subpath or config.arena_release or config.high_mem:
+            raise ColabError('v6 outputs are private scratch artifacts only')
+        safe_path(out_dir.absolute())
+        validate_source(safe_path(input_path.absolute()))
+    input_path = input_path.resolve()
+    if config.task in V6_TASKS:
+        # No v6 artifact is a master or an automatic Arena candidate.
+        output_names = artifact_names(config.task, input_path)
+        tracks = ((input_path, output_names[0]),)
+        output_filename = None
+    elif input_path.is_dir() and album_job:
         inputs = sorted(p for p in input_path.iterdir() if p.suffix.lower() in SUPPORTED_AUDIO_EXT)
         if not inputs:
             raise ColabError(f'empty audio album: {input_path}')
@@ -287,6 +309,8 @@ def build_colab_job_plan(config: ColabJobConfig) -> ColabJobPlan:
     else:
         output_filename = f'{input_path.stem}_{config.task}.flac'
         tracks = ((input_path, output_filename),)
+    if config.task not in V6_TASKS:
+        output_names = tuple(name for _, name in tracks)
     for path, _ in tracks:
         if not path.is_file() or path.is_symlink():
             raise ColabError(f'input audio file not found or unsafe: {path}')
@@ -296,7 +320,7 @@ def build_colab_job_plan(config: ColabJobConfig) -> ColabJobPlan:
     if config.drive_subpath:
         build_remote_uri(config.drive_subpath, remote_base=config.drive_remote_base)
 
-    out_dir = Path(config.out_dir).expanduser().resolve()
+    out_dir = out_dir.resolve()
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
     run_nonce = secrets.token_hex(4)
     session = _sanitize_session_name(
@@ -355,7 +379,7 @@ def build_colab_job_plan(config: ColabJobConfig) -> ColabJobPlan:
     ]
     download = [*base, 'download', '-s', session]
     audio = [ColabPlanStep('download_audio', [*download, f'/content/mr_out/{name}', str(out_dir / name)])
-             for _, name in tracks]
+             for name in output_names]
     report = ColabPlanStep('download_report', [*download, '/content/mr_out/worker_report.json',
                                                str(out_dir / 'worker_report.json')])
     # Packed-worker reports describe the size (and thus number of parts) of each FLAC.
@@ -516,7 +540,7 @@ def _validate_worker_report(
     *,
     expected_task: str,
     input_sha256: str,
-    output_sha256: str,
+    output_sha256: str | None = None,
 ) -> None:
     if report.get("status") != "ok":
         raise ColabError(f"worker_report.json did not report status='ok': {report.get('status')!r}")
@@ -530,17 +554,92 @@ def _validate_worker_report(
         raise ColabError(
             f"worker_report.json input_sha256 mismatch: expected {input_sha256}, got {report.get('input_sha256')}"
         )
-    if report.get("output_sha256") != output_sha256:
+    if expected_task not in V6_TASKS and report.get("output_sha256") != output_sha256:
         raise ColabError(
             f"worker_report.json output_sha256 mismatch: expected {output_sha256}, got {report.get('output_sha256')}"
         )
 
 
-def _pack_album(pack_path, tracks):
-    """Only ship the explicit audio set and Python DSP sources used on the VM."""
+def _validate_v6_outputs(plan, report, source_hash, outputs):
+    from mutagen.flac import FLAC
+    from rnext.cloud import model_manifest as pins, v6_worker
+
+    _validate_worker_report(report, expected_task=plan.task, input_sha256=source_hash)
+    artifacts = report['artifacts']
+    if report.get('source_sha256') != source_hash:
+        raise ColabError('v6 source binding mismatch')
+    for path in outputs:
+        record = artifacts[path.name]
+        if path.stat().st_size != record['bytes'] or sha256_file(path) != record.get('sha256'):
+            raise ColabError('HASH_MISMATCH')
+        if path.suffix == '.flac':
+            flac = FLAC(path)
+            if plan.task == 'v6_apollo_rescue':
+                for key, value in v6_worker.apollo_tags(source_hash).items():
+                    if flac.get(key) != [value]:
+                        raise ColabError('missing or conflicting Apollo tag')
+            info = flac.info
+            if (info.bits_per_sample != 24 or info.total_samples != report['num_frames']
+                    or info.channels != report['channels'] or info.sample_rate != report['sample_rate']):
+                raise ColabError('invalid v6 PCM24 delivery')
+    # The final allowlisted item is the stem index or Apollo sidecar.
+    index = _read_report(outputs[-1])
+    if index.get('source_sha256') != source_hash or any(report.get(k) != v for k, v in index.items()):
+        raise ColabError('v6 index does not match worker report')
+    if plan.task == 'v6_stem_separate':
+        files = {p.stem: p.name for p in outputs[:-1]}
+        hashes = {key: artifacts[name]['sha256'] for key, name in files.items()}
+        if index.get('stem_files') != files or index.get('stem_sha256s') != hashes:
+            raise ColabError('v6 stem index mismatch')
+    elif (index.get('preview_kind') != 'apollo_rescue' or index.get('is_generative_preview') is not True
+          or index.get('not_original_restoration') is not True or index.get('synthesized_codec_rescue') is not True
+          or index.get('model_sha256') != pins.RUNTIME_MODELS['apollo'].sha256
+          or index.get('model_license') != 'CC-BY-SA-4.0' or index.get('attribution') != pins.APOLLO_ATTRIBUTION
+          or index.get('candidate_sha256') != artifacts[outputs[0].name]['sha256']
+          or index.get('preview_artifacts') != dict(derivative_flac=outputs[0].name, sidecar_json=outputs[1].name)
+          or index.get('anti_hallucination', {}).get('mode') != 'apollo'
+          or index.get('anti_hallucination', {}).get('passed') is not True):
+        raise ColabError('invalid Apollo companion')
+
+
+def _validate_outputs(plan, report, digests, outputs):
+    for output in outputs:
+        if not output.is_file() or output.is_symlink():
+            raise ColabError(f'Colab job finished without expected output artifact: {output}')
+    if plan.task in V6_TASKS:
+        return _validate_v6_outputs(plan, report, digests[Path(plan.input_path).name], outputs)
+    rows = report.get('tracks', {})
+    album_job = plan.task in ALBUM_TASKS
+    if album_job and (not isinstance(rows, dict) or set(rows) != set(digests)):
+        raise ColabError('worker report track list does not match album')
+    for (source, name), output in zip(plan.tracks, outputs):
+        meta = report
+        if album_job:
+            row = rows[source.name]
+            if row.get('output_name') != name:
+                raise ColabError('worker report output name mismatch')
+            meta = {**report, 'input_sha256': row.get('input_sha256'),
+                    'output_sha256': row.get('output_sha256')}
+        _validate_worker_report(meta, expected_task=plan.task, input_sha256=digests[source.name],
+                                output_sha256=sha256_file(output))
+        with output.open('rb') as fh:
+            if fh.read(4) != b'fLaC' or F.ffprobe_audio(str(output))['bps'] != 24:
+                raise ColabError(f'expected native 24-bit FLAC: {output}')
+
+
+def _pack_album(pack_path, tracks, *, task=None):
+    """Ship explicit inputs and a self-contained VM import tree, never local caches."""
     package = _features_module_path().parent
+    modules = [package / '__init__.py', package / 'features.py']
+    if task is None or task in V6_TASKS:
+        # Namespace subpackages avoid the local cloud/drive and DSP re-exports.
+        modules.extend(package / name for name in (
+            'album/pcm.py', 'cloud/metrics.py', 'cloud/model_manifest.py', 'cloud/v6_worker.py',
+            'dsp/anti_hallucination.py', 'dsp/stereo_safety.py'))
+    else:
+        modules.extend(sorted((package / 'dsp').glob('*.py')))
     with ZipFile(pack_path, 'x') as pack:
-        for module in (package / '__init__.py', package / 'features.py', *sorted((package / 'dsp').glob('*.py'))):
+        for module in modules:
             pack.write(module, module.relative_to(package.parent))
         for source, _ in tracks:
             pack.write(source, 'audio/' + source.name)
@@ -627,7 +726,14 @@ def _execute_plan(plan, pack_parts, transfer_dir, runner):
                 _run_step(plan, step, runner)
                 if step.stage == 'download_report':
                     report = _read_report(Path(step.cmd[-1]))
-                    if plan.task in ALBUM_TASKS:
+                    if plan.task in V6_TASKS:
+                        artifacts = report.get('artifacts')
+                        if (report.get('status') != 'ok' or not isinstance(artifacts, dict)
+                                or set(artifacts) != set(plan.output_names)
+                                or not all(isinstance(row, dict) for row in artifacts.values())):
+                            raise ColabError('invalid v6 artifact table')
+                        sizes = {name: row.get('bytes') for name, row in artifacts.items()}
+                    elif plan.task in ALBUM_TASKS:
                         try:
                             sizes = {r['output_name']: r['output_bytes'] for r in report['tracks'].values()}
                         except (KeyError, AttributeError, TypeError) as exc:
@@ -657,7 +763,7 @@ def run_colab_job(
     input_path = Path(plan.input_path)
     worker_script_path = Path(plan.worker_script_path)
     session_state_path = Path(plan.session_state_path)
-    outputs = [out_dir / name for _, name in plan.tracks]
+    outputs = [out_dir / name for name in plan.output_names]
     is_album = plan.output_filename is None
     album_job = plan.task in ALBUM_TASKS
     # CLI state may need to survive a failed teardown. Keep bulky transfer
@@ -672,6 +778,12 @@ def run_colab_job(
     attempted = False
 
     try:
+        if plan.task in V6_TASKS:
+            # VALID_TASKS is also exposed by the legacy CLI. Registration must
+            # not make that CLI an unmetered alternative to the job ledger.
+            from rnext.album.gpu import _BoundedRunner
+            if not isinstance(runner, _BoundedRunner) or config.min_cu != runner.cap:
+                raise ColabError('v6 requires a reserved run_v6_task dispatch')
         out_dir.mkdir(parents=True, exist_ok=True)
         # Acquire task-independent atomic lock BEFORE checking existing artifacts and
         # hold it through manifest write & Drive upload so concurrent jobs cannot race.
@@ -698,7 +810,7 @@ def run_colab_job(
             digests = {input_path.name: metrics_before['sha256']}
         if album_job:
             transfer_dir.mkdir()
-            _pack_album(pack_path, plan.tracks)
+            _pack_album(pack_path, plan.tracks, task=plan.task)
             pack_parts = split_transfer(pack_path, TRANSFER_BYTES)
         worker_source = render_worker_script(
             task=plan.task,
@@ -731,26 +843,7 @@ def run_colab_job(
                 session_config=session_state_path, runner=runner,
             )
 
-        for output in outputs:
-            if not output.is_file():
-                raise ColabError(f'Colab job finished without expected output artifact: {output}')
-
-        rows = colab_meta.get('tracks', {})
-        if album_job and (not isinstance(rows, dict) or set(rows) != set(digests)):
-            raise ColabError('worker report track list does not match album')
-        for (source, name), output in zip(plan.tracks, outputs):
-            meta = colab_meta
-            if album_job:
-                row = rows[source.name]
-                if row.get('output_name') != name:
-                    raise ColabError('worker report output name mismatch')
-                meta = {**colab_meta, 'input_sha256': row.get('input_sha256'),
-                        'output_sha256': row.get('output_sha256')}
-            _validate_worker_report(meta, expected_task=plan.task, input_sha256=digests[source.name],
-                                    output_sha256=sha256_file(output))
-            with output.open('rb') as fh:
-                if fh.read(4) != b'fLaC' or F.ffprobe_audio(str(output))['bps'] != 24:
-                    raise ColabError(f'expected native 24-bit FLAC: {output}')
+        _validate_outputs(plan, colab_meta, digests, outputs)
 
         metrics_after = None if is_album else measure_audio_file(outputs[0])
 
@@ -760,7 +853,7 @@ def run_colab_job(
             else None
         )
 
-        if is_album:
+        if is_album and plan.task not in V6_TASKS:
             manifest = dict(task=plan.task, gpu=plan.gpu, session=plan.session, drive_uri=drive_uri,
                             colab_metadata=colab_meta, sessions_clean_after=sessions_clean)
         else:
@@ -770,7 +863,11 @@ def run_colab_job(
                 metrics_after=metrics_after, colab_metadata=colab_meta, drive_uri=drive_uri,
             )
         if config.min_cu is not None:
-            manifest.update(cu_before=cu_before, cu_after=cu_after, cu_delta=cu_before - cu_after)
+            # Keep exact decimal balance boundaries (e.g. 4.1 - 4.0) when
+            # rounding a metered v6 charge up to integer micro-CU.
+            delta = (float(Decimal(str(cu_before)) - Decimal(str(cu_after)))
+                     if plan.task in V6_TASKS else cu_before - cu_after)
+            manifest.update(cu_before=cu_before, cu_after=cu_after, cu_delta=delta)
         if config.arena_release is not None:
             manifest['releases'] = [config.arena_release]
         write_manifest(manifest_path, manifest)

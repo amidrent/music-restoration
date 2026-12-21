@@ -26,8 +26,9 @@ if globals().get("__package__"):
     from rnext.album.pcm import write_flac24
 
 STEM_TASKS = ('demucs', 'bs_roformer')
-ALBUM_TASKS = (*STEM_TASKS, 'neural_declip', 'audiosr')
-VALID_TASKS = ('gpu_smoke', 'neural_declip', *STEM_TASKS, 'audiosr')
+V6_TASKS = ('v6_stem_separate', 'v6_apollo_rescue')
+ALBUM_TASKS = (*STEM_TASKS, 'neural_declip', 'audiosr', *V6_TASKS)
+VALID_TASKS = ('gpu_smoke', 'neural_declip', *STEM_TASKS, 'audiosr', *V6_TASKS)
 STEMS = ('drums', 'vocals', 'bass', 'other')
 PACK_NAME = 'mr_album.zip'
 # colab upload/download use a single base64 JSON request, not streaming I/O.
@@ -110,6 +111,9 @@ def validate_task_options(task, options):
         values = dict(options)
     else:
         raise ValueError(f'{task} extra_options must be a mapping')
+    if task in V6_TASKS:
+        from rnext.cloud.v6_worker import validate_options
+        return validate_options(task, values)
     if task in STEM_TASKS:
         return validate_stem_options(values)
     if task == 'gpu_smoke':
@@ -185,6 +189,11 @@ def render_worker_script(*, task, input_filename=None, output_filename=None, ext
     tracks = [(input_filename, output_filename)] if tracks is None else tracks
     if not tracks:
         raise ValueError('empty track list')
+    if task in V6_TASKS:
+        from rnext.cloud.v6_worker import validate_track_name
+        if len(tracks) != 1:
+            raise ValueError('v6 requires one track')
+        validate_track_name(tracks[0][0])
     for source, dest in tracks:
         for name in (source, dest):
             if not name or name in ('.', '..') or Path(name).name != name or '\\' in name:
@@ -196,7 +205,7 @@ def render_worker_script(*, task, input_filename=None, output_filename=None, ext
     options = validate_task_options(task, extra_options)
     cfg = json.dumps(dict(task=task, tracks=tracks, options=options,
                           pack_parts=pack_parts or [PACK_NAME]), sort_keys=True)
-    # Neither the smoke upload nor the DSP pack includes rnext.album or mutagen.
+    # The smoke upload and legacy DSP packs do not require rnext.album or mutagen.
     program = (Path(__file__).read_text(encoding='utf-8') + '\n' + inspect.getsource(write_flac24)
                + f'\nrun_worker(json.loads({cfg!r}))\n')
     if task == 'audiosr':
@@ -560,17 +569,61 @@ def _gpu_spectral_declip(x, sr, iterations, clip_threshold=.985, n_fft=2048):
     return restored.cpu().numpy().T, meta
 
 
+def _prepare_v6_runtime(scratch, roles):
+    """VM only, after all weight/config gates. Never use a floating model checkout."""
+    from importlib.util import find_spec
+    import re
+    from rnext.cloud import model_manifest as pins
+
+    dependencies = {'mutagen': 'mutagen==1.47.0', 'yaml': 'PyYAML==6.0.2'}
+    missing = [pkg for name, pkg in dependencies.items() if name not in sys.modules and find_spec(name) is None]
+    if missing:
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', '--only-binary=:all:',
+                        *missing], check=True)
+    if 'apollo' not in roles:
+        return
+    # The architecture and the verified YAML come from the same commit. Fetch
+    # into private scratch, checking the commit before materializing any code.
+    config = pins.RUNTIME_CONFIGS['apollo']
+    match = re.fullmatch(r'https://raw\.githubusercontent\.com/(JusperLee/Apollo)/([0-9a-f]{40})/configs/apollo\.yaml',
+                         config.url)
+    if not match:
+        raise RuntimeError('missing immutable Apollo source revision')
+    repo, revision = match.groups()
+    git = ['git', '-C', str(scratch)]
+    subprocess.run([*git, 'init', '-q'], check=True)
+    subprocess.run([*git, 'fetch', '-q', '--depth=1', '--no-tags', f'https://github.com/{repo}.git', revision],
+                   check=True)
+    if subprocess.check_output([*git, 'rev-parse', 'FETCH_HEAD'], text=True).strip() != revision:
+        raise RuntimeError('unexpected Apollo source revision')
+    subprocess.run([*git, 'checkout', '-q', revision, '--', 'look2hear'], check=True)
+
+
 def run_worker(cfg, content=Path('/content')):
+    """Execute the bound worker and propagate failures to the VM teardown boundary."""
+    out = content / 'mr_out'
+    out.mkdir(exist_ok=True)
+    try:
+        _run_worker(cfg, content, out)
+    except Exception as exc:
+        # Also cover setup/transfer failures outside the model worker.
+        path = out / 'worker_report.json'
+        if cfg.get('task') in V6_TASKS and not path.exists():
+            failure = dict(status='failed', task=cfg['task'], error=type(exc).__name__)
+            path.write_text(json.dumps(failure), encoding='utf-8')
+        raise
+
+
+def _run_worker(cfg, content, out):
     if str(content) not in sys.path:
         sys.path.insert(0, str(content))
     import rnext_features as F
 
-    torch, _ = _require_cuda()
     start = time.monotonic()
     tracks, task = cfg['tracks'], cfg['task']
-    options = cfg.get('options') or {}
-    out = content / 'mr_out'
-    out.mkdir(exist_ok=True)
+    options = cfg.get('options', {})
+    if task not in V6_TASKS:
+        torch, _ = _require_cuda()
     with tempfile.TemporaryDirectory(dir=content) as tmp:
         scratch = Path(tmp)
         if task in ALBUM_TASKS:
@@ -584,10 +637,20 @@ def run_worker(cfg, content=Path('/content')):
             archive.unlink()
             sys.path.insert(0, str(scratch))
             try:
-                meta = _restore_album(task, tracks, scratch, out, F, options)
+                if task in V6_TASKS:
+                    from rnext.cloud import v6_worker
+                    (source, _), = tracks
+                    v6_worker.validate_track_name(source)
+                    meta = v6_worker.run_task(task, scratch / 'audio' / source, out, options=options,
+                                              model_dir=scratch / 'models', fetch=urlretrieve,
+                                              prepare=lambda roles: _prepare_v6_runtime(scratch, roles))
+                    for name in meta['artifacts']:
+                        split_transfer(out / name, TRANSFER_BYTES)
+                else:
+                    meta = _restore_album(task, tracks, scratch, out, F, options)
             finally:
                 sys.path.remove(str(scratch))
-            if len(tracks) == 1:
+            if task not in V6_TASKS and len(tracks) == 1:
                 row = meta['tracks'][tracks[0][0]]
                 meta.update(input_name=tracks[0][0], output_name=row['output_name'],
                             input_sha256=row['input_sha256'], output_sha256=row['output_sha256'],
@@ -607,7 +670,8 @@ def run_worker(cfg, content=Path('/content')):
             meta.update(input_name=source, input_sha256=_sha256(path), output_name=dest,
                         output_sha256=_sha256(out / dest), sample_rate=sr,
                         channels=y.shape[1], num_frames=len(y))
+    if task not in V6_TASKS:
+        meta.update(gpu_name=torch.cuda.get_device_name(0), torch_version=torch.__version__)
     report = dict(task=task, status='ok', cuda_available=True, device='cuda',
-                  gpu_name=torch.cuda.get_device_name(0), torch_version=torch.__version__,
                   elapsed_s=round(time.monotonic()-start, 3), **meta)
     (out / 'worker_report.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
