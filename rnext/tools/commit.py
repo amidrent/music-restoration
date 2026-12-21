@@ -26,6 +26,8 @@ def _full(state, job, track, key):
 
 def _preview(state, job, track, key):
     row = _full(state, job, track, key)
+    if state.pair_vetoed(job, track.sha256, row['sha256']):
+        raise ToolError('SAFETY_RAIL_FAILED', f'{track.track_id}: HF preview vetoed by Audio-QA')
     files = row.get('preview_artifacts', {})
     if (not row.get('is_generative_preview') or not row.get('synthesized_hf_band')
             or not row.get('not_original_restoration') or row.get('bypassed')

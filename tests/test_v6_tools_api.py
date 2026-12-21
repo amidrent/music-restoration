@@ -32,11 +32,15 @@ def refused(code, fn, *args, **kwargs):
 
 
 class Album:
-    def __init__(self, root, *, mp3=False, preserve=False, seconds=1.2, **options):
+    def __init__(self, root, *, mp3=False, preserve=False, seconds=1.2, cutoff=None, **options):
         self.source, self.work, self.dest = root / 'source', root / 'work', root / 'dest'
         self.source.mkdir()
         self.file = self.source / ('01.mp3' if mp3 else '01.flac')
         x = np.random.default_rng(101).normal(0, .041, (round(SR * seconds), 2))
+        if cutoff is not None:
+            spectrum = np.fft.rfft(x, axis=0)
+            spectrum[np.fft.rfftfreq(len(x), 1 / SR) >= cutoff] = 0
+            x = np.fft.irfft(spectrum, n=len(x), axis=0)
         if not preserve:
             x += .035  # Persistent DC authorizes edits, not declip or expansion.
         if mp3:
@@ -506,6 +510,19 @@ def test_apollo_companion_respects_recorded_veto(tmp_path, offline, mp3, primary
     assert not verdict['accepted'] and verdict['second_critic']['verdict'] == secondary
     refused('SAFETY_RAIL_FAILED', a.commit, **plan)
     assert not a.dest.exists() and offline.posts == [critic.RESPONSES, critic.GEMINI_ENDPOINT]
+
+
+@pytest.mark.parametrize('primary,secondary', [('flag', 'pass'), ('pass', 'unsure')])
+def test_hf_preview_respects_recorded_veto(tmp_path, offline, primary, secondary):
+    a = Album(tmp_path, cutoff=8000, second_critic=critic.SECOND_MODEL)
+    preview = a.call('render_candidate', scope='full', steps=[dict(tool='hf_preview', params={'cutoff_hz': 8000})])
+    assert preview['synthesized_hf_band']
+    _quota()
+    offline.astra, offline.gemini = primary, secondary
+    verdict = a.listen(preview)
+    assert (verdict['verdict'], verdict['second_critic']['verdict']) == (primary, secondary)
+    refused('SAFETY_RAIL_FAILED', a.commit, recipe_candidate_id='identity', preview_candidate_id=preview['candidate_id'])
+    assert not a.dest.exists()
 
 
 @pytest.mark.parametrize('interrupted', [False, True])
