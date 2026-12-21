@@ -14,11 +14,11 @@ mkdir -p "$MR_WORK_DIR/runs"
 export RUN=$(mktemp -d "$MR_WORK_DIR/runs/${ALBUM}.XXXXXXXX")
 ```
 
-**Drive:** the default base is `gdrive:darkfactory-storage/music-restoration` (override with `MR_RCLONE_REMOTE`). Pull into fresh scratch and stage only the audio:
+**Drive:** the default base is `gdrive:Music` (override with `MR_RCLONE_REMOTE`). Pull into fresh scratch and stage only the audio:
 
 ```bash
 INTAKE=$(mktemp -d "$MR_WORK_DIR/intake.XXXXXXXX")
-python3 scripts/drive_sync.py download "intake/$ALBUM" "$INTAKE" --execute
+python3 scripts/drive_sync.py download "Intake/$ALBUM" "$INTAKE" --execute
 python3 - "$INTAKE" "$RUN" <<'PY'
 from pathlib import Path
 import sys

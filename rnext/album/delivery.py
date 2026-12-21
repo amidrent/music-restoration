@@ -116,7 +116,7 @@ class Drive:
 
     def intake(self):
         """List only candidate directories on the account checked by the pipeline."""
-        uri = drive.build_remote_uri("intake", self.base)
+        uri = drive.build_remote_uri("Intake", self.base)
         text = self._call("lsjson", uri, "--dirs-only", missing=(3, 4))
         if text is None:
             return []
@@ -129,7 +129,7 @@ class Drive:
     def intake_manifest(self, album):
         """Pin a duplicate-free, lossless input layout before transferring any bytes."""
         from rnext.album.sources import AUDIO, AUX
-        uri = drive.build_remote_uri("intake/" + drive.album_name(album), self.base)
+        uri = drive.build_remote_uri("Intake/" + drive.album_name(album), self.base)
         rows = json.loads(self._call("lsjson", uri, "--recursive", "--files-only", "--hash", timeout=300))
         if not isinstance(rows, list):
             raise ValueError("invalid Drive inventory")
@@ -154,7 +154,7 @@ class Drive:
 
     def pull(self, album, manifest, dest):
         """Copy missing or damaged files from the pinned snapshot without a second full transfer."""
-        uri = drive.build_remote_uri("intake/" + drive.album_name(album), self.base)
+        uri = drive.build_remote_uri("Intake/" + drive.album_name(album), self.base)
         dest.mkdir(exist_ok=True)
         for extra in set(inventory(dest)) - manifest.keys():
             # Recent rclone versions can leave a named temporary file after

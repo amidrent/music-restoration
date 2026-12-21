@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-session", action="store_true", help="Keep Colab VM running after completion (default: auto-stop).")
     p.add_argument("--dry-run", action="store_true", help="Validate inputs and print planned commands without starting a VM.")
     p.add_argument("--drive-subpath", default=None, help="Optional Google Drive subpath under remote base for post-run upload + check.")
-    p.add_argument("--drive-remote", default=None, help="Override rclone remote base (default: MR_RCLONE_REMOTE or gdrive:darkfactory-storage/music-restoration).")
+    p.add_argument("--drive-remote", default=None, help="Override rclone remote base (default: MR_RCLONE_REMOTE or gdrive:Music).")
     p.add_argument("--colab-bin", default=None, help="Optional path to colab CLI executable.")
     p.add_argument("--rclone-bin", default=None, help="Optional path to rclone executable.")
     p.add_argument("--min-cu", type=float, default=None,

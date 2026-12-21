@@ -145,7 +145,7 @@ def test_build_and_write_manifest_deterministic_and_portable(tmp_path: Path) -> 
         metrics_before=m_before,
         metrics_after=m_after,
         colab_metadata={"gpu_name": "Tesla T4", "cuda_available": True},
-        drive_uri="gdrive:darkfactory-storage/music-restoration/smoke/run1",
+        drive_uri="gdrive:Music/smoke/run1",
     )
     assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION
     assert manifest["input"]["name"] == "input.wav"

@@ -22,7 +22,7 @@ def test_album_drive_plan_uses_intake_and_dated_runs(tmp_path, monkeypatch):
     dest = tmp_path / 'download'
     pull = drive.pull_album('Moon Disc', dest)
     assert not pull.executed and not dest.exists()
-    assert pull.remote_uri == drive.DEFAULT_REMOTE_BASE + '/intake/Moon Disc'
+    assert pull.remote_uri == drive.DEFAULT_REMOTE_BASE + '/Intake/Moon Disc'
     run = tmp_path / '2026-11-28_Moon Disc'
     run.mkdir()
     (run / 'REPORT.md').write_text('# Moon Disc')
@@ -204,7 +204,7 @@ def test_worker_sources_route_to_same_run(tmp_path, remote, kind, monkeypatch):
     assert [c[1] for c in remote.calls[3:]] == ['lsjson']
 
 
-@pytest.mark.parametrize('bad', ['../other', 'intake/../other', 'gdrive:elsewhere/album', 'a/b', '.env', ''])
+@pytest.mark.parametrize('bad', ['../other', 'Intake/../other', 'gdrive:elsewhere/album', 'a/b', '.env', ''])
 def test_drive_intake_bounded_to_one_album(tmp_path, remote, bad):
     with pytest.raises((ValueError, drive.DriveError)):
         pipeline.run_pipeline('gdrive', bad, runner=remote)
@@ -223,7 +223,7 @@ def test_empty_and_unsafe_album_never_publish(tmp_path, remote):
 
 
 def test_drive_failures_are_not_published_or_reported_as_success(tmp_path, remote):
-    (remote.root / 'intake/Empty').mkdir(parents=True)
+    (remote.root / 'Intake/Empty').mkdir(parents=True)
     with pytest.raises(drive.DriveError, match='missing orig'):
         pipeline.run_pipeline('gdrive', 'Empty', runner=remote)
     assert len(remote.calls) == 1
@@ -241,7 +241,7 @@ def test_drive_failures_are_not_published_or_reported_as_success(tmp_path, remot
 
 
 def test_incomplete_measurement_does_not_push(tmp_path, remote, monkeypatch):
-    source = remote.root / 'intake/Album/orig'
+    source = remote.root / 'Intake/Album/orig'
     source.mkdir(parents=True)
     (source / '01.flac').touch()
 
@@ -343,7 +343,7 @@ def pcm_codec(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('masters', [(), ('master A', 'master B')])
 def test_real_audio_through_verified_push(tmp_path, remote, pcm_codec, monkeypatch, masters):
-    src = remote.root / 'intake/Test Album'
+    src = remote.root / 'Intake/Test Album'
     original = src / 'orig/01 tone.wav'
     tone(original, 440)
     for i, alias in enumerate(masters):
@@ -355,7 +355,7 @@ def test_real_audio_through_verified_push(tmp_path, remote, pcm_codec, monkeypat
         return restore(*args, **kwargs)
 
     monkeypatch.setattr(pipeline.restore_safe, 'restore_album', observe)
-    run = pipeline.run_pipeline('gdrive', remote.base + '/intake/Test Album/', runner=remote)
+    run = pipeline.run_pipeline('gdrive', remote.base + '/Intake/Test Album/', runner=remote)
     assert [c[1] for c in remote.calls] == ['copy', 'lsjson', 'copy', 'check']
     uploaded = remote.root / 'runs' / run.name
     assert uploaded.joinpath('orig', original.name).read_bytes() == original.read_bytes()

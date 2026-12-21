@@ -268,9 +268,9 @@ def run_pipeline(kind, source, *, album=None, work_dir=None, remote_base=None,
     if not source:
         raise ValueError('empty intake source')
     if kind == 'gdrive':
-        prefix = drive.build_remote_uri('intake', remote_base) + '/'
+        prefix = drive.build_remote_uri('Intake', remote_base) + '/'
         source = source.rstrip('/')
-        source = source[len(prefix):] if source.startswith(prefix) else source.removeprefix('intake/')
+        source = source[len(prefix):] if source.startswith(prefix) else source.removeprefix('Intake/')
         default_name = drive.album_name(source)
     elif kind == 'magnet':
         params = parse_qs(urlsplit(source).query)

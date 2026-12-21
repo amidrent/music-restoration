@@ -14,7 +14,7 @@ Work from the music-restoration repository root. Read [quality.md](references/qu
 
 Follow the [v3 tuning playbook](references/tuning-playbook.md) for the runnable commands, from intake through verified archive. Work on the cloud worker; do not stage heavy masters on the laptop.
 
-1. Pull `intake/<album>` from `gdrive:` or complete an authorized `.torrent` download. Check edition, provenance, alignment and numbered track layout; preserve `orig/` and optional `masters/<alias>/`.
+1. Pull `Intake/<album>` from `gdrive:` or complete an authorized `.torrent` download. Check edition, provenance, alignment and numbered track layout; preserve `orig/` and optional `masters/<alias>/`.
 2. Run `python3 scripts/agent_tune.py --src "$RUN/orig" --out "$RUN/tuned"` on FLAC tracks. Inspect the profile, preview trials and rollback history in `tuning.json`. Read `best_recipe.json` and confirm every full-length 24-bit FLAC passed decode-back QC in `tuned/restored/report.json`.
 3. Point the Multi-Master Arena manifest at `tuned/restored/`, not a preview or the default CPU cascade. Inspect matches, skips and reference distances. Generate the Blind ABX pack from those same sides. Give listeners only anonymous `abx/`; keep the answer key private.
 4. Upload to a new private Drive run and verify it before freeing scratch. Report engineering results separately from listening results. No listener means no preference verdict.

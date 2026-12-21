@@ -282,9 +282,9 @@ def test_pinned_drive_intake_resumes_only_missing_bytes_and_verifies_md5(tmp_pat
         op, uri = cmd[1:3]
         ops[op] += 1
         if op == "lsjson" and "--dirs-only" in cmd:
-            assert uri == "gdrive:private/intake"
+            assert uri == "gdrive:private/Intake"
             return completed([{"Name": label, "IsDir": True}])
-        assert uri == "gdrive:private/intake/" + label
+        assert uri == "gdrive:private/Intake/" + label
         if op == "lsjson":
             return completed([{"Path": path, "Size": len(data), "Hashes": {
                               "md5": md5(data, usedforsecurity=False).hexdigest()}}

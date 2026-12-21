@@ -18,7 +18,9 @@ credit. Colab and ADB are optional. Keep `MR_STATE_DIR` on local POSIX storage
 with room for the input, processing checkpoints and release.
 
 Put a release under `inbox/Artist - Album/` in the configured data root, or
-use private Drive intake. Run `mr add-album "Artist - Album"`. This allows
+use private Drive intake under `gdrive:Music/Intake/` (published albums land in
+`gdrive:Music/Albums/`, phone-ready copies in `gdrive:Music/Phone-Ready/`).
+Run `mr add-album "Artist - Album"`. This allows
 native listening up to $2 per job and publishes to the private Drive.
 For a disconnected trial use `mr doctor --offline` and
 `mr add-album "Artist - Album" --offline --source ./input --out ./release`.

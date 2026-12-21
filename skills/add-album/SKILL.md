@@ -71,7 +71,7 @@ For repeatable v4 parity use `mr add-album --auto --backend python "Artist - Alb
 The command searches the configured inbox, then private Drive intake. Pass a
 known directory with `--source DIR`, repeating it for competing editions.
 For a title alone, use the matching inbox release. Disambiguate multiple
-artists with the existing request context. On Drive use `intake/Artist - Album/orig/`.
+artists with the existing request context. On Drive use `Intake/Artist - Album/orig/`.
 Use `--tracker` for authorized tracker acquisition. Keep destinations outside
 the input. The default publishes locally and to private Drive. Add `--phone`
 only for requested ADB delivery. Use `--no-drive` for local publication.

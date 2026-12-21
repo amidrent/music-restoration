@@ -29,7 +29,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-DEFAULT_REMOTE_BASE = "gdrive:darkfactory-storage/music-restoration"
+DEFAULT_REMOTE_BASE = "gdrive:Music"
 # Explicit, bounded retry policy: 1 top-level attempt, up to 3 HTTP-level retries
 # for transient Google Drive API 429/5xx responses.
 _RCLONE_RETRY_FLAGS = ("--retries", "1", "--low-level-retries", "3")
@@ -455,11 +455,11 @@ def album_name(name: str) -> str:
 def pull_album(album: str, dest: Path, *, remote_base: str | None = None,
                dry_run: bool = True, rclone_bin: str | None = None,
                runner: Any = subprocess.run) -> DriveTransferResult:
-    """Copy intake/<album> (orig/ and optional masters/<alias>/) into a fresh dest."""
+    """Copy Intake/<album> (orig/ and optional masters/<alias>/) into a fresh dest."""
     dest = Path(dest)
     if dest.is_symlink() or (dest.exists() and (not dest.is_dir() or any(dest.iterdir()))):
         raise DriveError(f'album pull requires a new or empty directory: {dest}')
-    result = download_path(f'intake/{album_name(album)}', dest, remote_base=remote_base,
+    result = download_path(f'Intake/{album_name(album)}', dest, remote_base=remote_base,
                            dry_run=dry_run, rclone_bin=rclone_bin, runner=runner)
     if result.executed and not (dest / 'orig').is_dir():
         raise DriveError(f'intake album is missing orig/: {dest}')
