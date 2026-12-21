@@ -156,6 +156,14 @@ def test_invalid_pcm_rejected_before_identity_or_gain_only_mix(monkeypatch, bad_
             finalize_delivery(np.zeros_like(bad), bad, 44100, skipped)
 
 
+@pytest.mark.parametrize('recipe', [{}, {'gain_db': .5}])
+@pytest.mark.parametrize('bad_value', [None, np.nan, np.inf, -np.inf])
+def test_direct_stem_recipe_rejects_invalid_pcm_even_without_tools(recipe, bad_value):
+    pcm = np.empty((0, 2)) if bad_value is None else np.array([[.1, bad_value]])
+    with pytest.raises(ValueError, match='^INVALID_ARGUMENT:'):
+        apply_stem_recipe('vocals', pcm, 48000, 24, recipe, parent_profile=PROFILE)
+
+
 def test_matching_empty_arrays_are_not_an_identity_mix():
     x = np.empty((0, 2))
     with pytest.raises(ValueError, match='^INVALID_ARGUMENT:'):
@@ -361,6 +369,18 @@ def test_de_ess_rejects_equal_amplitude_stopband_tones(sr, outside):
     assert max(residual[:3500].max(), residual[11001:].max()) <= peak * 10**(-40 / 20)
 
 
+def test_de_ess_rejects_loud_stopband_tone_with_distributed_sibilance():
+    sr = 96000
+    t = np.arange(sr) / sr
+    sibilance = sum(.02 * np.sin(2 * np.pi * hz * t) for hz in range(5200, 7601, 100))
+    x = (.25 * np.sin(2 * np.pi * 11001 * t) + sibilance)[:, None]
+    y = _render('vocals', x, {'de_ess': {}}, sr)
+    residual = abs(np.fft.rfft((x - y)[:, 0]))
+    peak = residual[4500:9001].max()
+    assert peak > 0. and np.linalg.norm(y) < np.linalg.norm(x)
+    assert max(residual[:3500].max(), residual[11001:].max()) <= peak * 10**(-40 / 20)
+
+
 @pytest.mark.parametrize('sr', [44100, 48000, 96000])
 def test_de_ess_has_stable_zero_phase_impulse_response(sr):
     # A single detector frame holds the gain constant, exposing filter phase.
@@ -395,7 +415,8 @@ def test_de_ess_active_gate_attack_release_and_linear_interpolation():
     x = (.4 * np.cos(2 * np.pi * 6000 * t))[:, None]
     x[20 * hop:] *= .1  # still pure sibilance, but 20 dB below p90
     y = _render('vocals', x, {'de_ess': {'max_reduction_db': 3.5}})
-    band = signal.sosfiltfilt(signal.butter(6, (4500, 9000), 'bandpass', fs=sr, output='sos'), x, axis=0)
+    sos = signal.butter(8, (4500, 9000), 'bandpass', fs=sr, output='sos')
+    band = signal.sosfiltfilt(sos, x, axis=0, padlen=round(.002 * sr))
     floor = 10**(-3.5 / 20)
     attack = floor + (1 - floor) * np.exp(-np.arange(1, 21) * 10 / 3)
     release = 1 + (attack[-1] - 1) * np.exp(-np.arange(1, 21) * 10 / 40)

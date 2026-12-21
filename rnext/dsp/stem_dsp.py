@@ -59,24 +59,25 @@ def _check_recipe(stem, recipe, profile):
     return gain_factor(recipe.get('gain_db', 0.0))
 
 
-def _zero_phase(sos, x):
-    # Cap SciPy's default padding for excerpts shorter than the filter pad.
-    return signal.sosfiltfilt(sos, x, axis=0, padlen=min(3 * (2 * len(sos) + 1), len(x) - 1))
+def _zero_phase(sos, x, *, min_pad=0):
+    pad = max(3 * (2 * len(sos) + 1), min_pad)
+    return signal.sosfiltfilt(sos, x, axis=0, padlen=min(pad, len(x) - 1))
 
 
 def _de_ess(x, sr, reduction):
     """Apply linked gain only to the zero-phase sibilance band.
 
-    At 44.1/48/96 kHz the tightest prewarped Butterworth stop edge is
-    w=1.65678 (11 kHz at 96 kHz). Forward/backward amplitude 1/(1+w**(2N))
-    requires N >= log(99)/(2 log(w)) = 4.55 for -40 dB. Fourth order only
-    gives -35.23 dB; six is the minimum even order and gives -52.64 dB.
+    Sixth order lacks margin when sibilance spans many bins but a single
+    loud tone sits just outside the stop edge. At 96 kHz the eighth-order
+    forward/backward response measures -70.2 dB at 11,001 Hz, -80.2 dB at
+    3,500 Hz and 0.0 dB at 6,100 Hz.
     """
     high = 9000 if sr > 18000 else .99 * sr / 2
     if high <= 4500:
         return x
-    sos = signal.butter(6, (4500, high), btype='bandpass', fs=sr, output='sos')
-    band = _zero_phase(sos, x)
+    sos = signal.butter(8, (4500, high), btype='bandpass', fs=sr, output='sos')
+    # At 96 kHz the default 51-sample pad leaves asymmetric impulse tails.
+    band = _zero_phase(sos, x, min_pad=round(.002 * sr))
     hop = round(.010 * sr)
     starts = np.arange(0, len(x), hop)
     sizes = np.minimum(hop, len(x) - starts)
