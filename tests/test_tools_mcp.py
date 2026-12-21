@@ -48,7 +48,8 @@ def test_mcp_job_scoped_discovery_and_calls(tmp_path):
     basic = {'init_job', 'analyze_album', 'analyze_track', 'extract_excerpt', 'render_candidate', 'compare_candidates'}
     for i in (1, 3, 4):
         tools = values[i]['tools']
-        assert {t['name'] for t in tools} == (basic | {'colab_tool'} if i == 3 else basic)
+        # Under v6 §3.5, offline=True hides all 3 GPU tools even when enable_colab=True.
+        assert {t['name'] for t in tools} == basic
         assert all(t['inputSchema']['type'] == 'object' and not t['inputSchema']['additionalProperties'] for t in tools)
     assert values[2]['structuredContent']['job_id'] != ordinary and not values[2]['isError']
     assert values[6]['structuredContent']['v5_preserve'] and not values[6]['isError']

@@ -355,13 +355,20 @@ def test_isolated_preview_or_no_files(tmp_path, cutoff):
 def test_colab_discovery_and_add_album_double_opt_in(tmp_path):
     args = _setup(tmp_path)
     work = tmp_path / 'work'
-    for flag, cap, allowed in [(False, 4_000_000, False), (True, 3_999_999, False), (True, 10_000_001, False),
-                               (True, 4_000_000, True), (True, 10_000_000, True)]:
-        key = _start(tmp_path, dict(args, enable_colab=flag, cu_cap_micro=cap))['job_id']
-        assert ('colab_tool' in {r['name'] for r in handlers.list_tools(work, key)}) is allowed
-        if allowed:
-            assert handlers.call_tool('colab_tool', {'job_id': key}, work) == {'status': 'offline_mock', 'cu_micro': 0}
-        else:
+    gpu_tools = {'colab_tool', 'stem_separate', 'apollo_rescue'}
+    for offline, flag, cap, allowed in [
+        (True, True, 4_000_000, False),
+        (False, False, 4_000_000, False),
+        (False, True, 3_999_999, False),
+        (False, True, 10_000_001, False),
+        (False, True, 4_000_000, True),
+        (False, True, 10_000_000, True),
+    ]:
+        key = _start(tmp_path, dict(args, offline=offline, enable_colab=flag, cu_cap_micro=cap))['job_id']
+        names = {r['name'] for r in handlers.list_tools(work, key)}
+        assert (gpu_tools <= names) is allowed
+        if not allowed:
+            assert not (gpu_tools & names)
             with pytest.raises(ToolError) as err:
                 handlers.call_tool('colab_tool', {'job_id': key}, work)
             assert err.value.code == 'PLUGIN_DISABLED'
