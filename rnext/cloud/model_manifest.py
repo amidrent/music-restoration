@@ -1,20 +1,22 @@
 """Offline v6 model pins and pre-deserialization gates for the Colab worker.
 
-Use only manifest entries, never metadata supplied by a download. Config grants
+Only manifest entries determine integrity and usage permissions. Config grants
 cover the YAML alone; their weights_license describes the paired checkpoint.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections import defaultdict
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import pickle
 import stat
 from types import MappingProxyType
-from typing import Literal, Mapping
+from typing import Any, Literal, Mapping
 
 
 class ModelHashMismatch(ValueError):
@@ -54,6 +56,8 @@ class Artifact:
     config_role: str | None = None
     source_url: str | None = None
     unsafe_global: str | None = None
+    owner_waiver: bool = False
+    allow_omegaconf_config: bool = False
 
     @property
     def filename(self) -> str:
@@ -62,6 +66,15 @@ class Artifact:
 
 _ROFORMER_REPO = "https://huggingface.co/KitsuneX07/Music_Source_Sepetration_Models"
 _ROFORMER_REV = "b7b7daa869684790fb1704a050f737fefc77e469"
+_DEMUCS_FT_REV = "d74ac89c3a1e874fc78f152555cf4d8533f06cd4"
+_DEMUCS_BASE_REV = "cbc8a9b1a87023b7fd74e7b3412e6321c0eab003"
+# The model cards document provenance, not an upstream grant for these weights.
+_OWNER_WAIVER = "Owner-authorized private non-commercial personal use only (2026-12-21); no redistribution"
+_WAIVED_WEIGHTS = f"Upstream weights license unconfirmed. {_OWNER_WAIVER}"
+_PRIVATE_TERMS = dict(
+    code_license="MIT", weights_license=_WAIVED_WEIGHTS, owner_waiver=True,
+    license_status="approved", approved_scope=PRIVATE_SCOPE, redistributable=False,
+)
 _APOLLO_TERMS = dict(
     code_license="cc-by-sa-4.0", weights_license="cc-by-sa-4.0",
     attribution=APOLLO_ATTRIBUTION, license_evidence_url=_APOLLO_LICENSE,
@@ -72,16 +85,15 @@ _APOLLO_TERMS = dict(
 def _roformer(role, filename, size, digest):
     return Artifact(
         f"{_ROFORMER_REPO}/resolve/{_ROFORMER_REV}/vocal_models/{filename}", size, digest,
-        code_license="MIT", weights_license="community-unknown", config_role=role,
-        attribution="ViperX RoFormer weights via KitsuneX07; MSST / audio-separator (MIT code)",
-        license_evidence_url=f"{_ROFORMER_REPO}/blob/{_ROFORMER_REV}/README.md",
-        license_status="unresolved",  # The pinned model card declares license: unknown.
+        config_role=role,
+        attribution=f"ViperX RoFormer weights via KitsuneX07; MSST / audio-separator (MIT code). {_OWNER_WAIVER}",
+        license_evidence_url=f"{_ROFORMER_REPO}/blob/{_ROFORMER_REV}/README.md", **_PRIVATE_TERMS,
     )
 
 
 @dataclass(frozen=True)
 class DemucsCompatibilityEvidence:
-    """Static observation on the SHA-256-verified archive, not a pickle load."""
+    """Historical evidence for the rejected .th archives, not the runtime safetensors."""
 
     sha256: str
     unsafe_global: str = "demucs.htdemucs.HTDemucs"
@@ -105,15 +117,17 @@ DEMUCS_COMPATIBILITY_EVIDENCE = MappingProxyType({
 })
 
 
-def _demucs(role, filename, size, evidence: DemucsCompatibilityEvidence):
-    # The author's scientific-only (#327) and personal/research (#384) statements
-    # predate the v4 release. The MIT code license is not a v4 weights grant.
+def _demucs(role, filename, digest):
+    repo = "https://huggingface.co/adefossez/HTDemucs"
+    revision = _DEMUCS_BASE_REV
+    if role == "htdemucs_ft":
+        repo += "-ft"
+        revision = _DEMUCS_FT_REV
     return Artifact(
-        f"https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/{filename}", size, evidence.sha256,
-        code_license="MIT", weights_license="research-only-noncommercial", config_role=role,
-        attribution="Hybrid Transformer Demucs v4 by Rouard, Massa and Défossez / Meta FAIR",
-        license_evidence_url="https://github.com/facebookresearch/demucs/issues/384#issuecomment-1262197483",
-        license_status="unresolved", unsafe_global=evidence.unsafe_global,
+        f"{repo}/resolve/{revision}/{filename}", 84_025_440, digest,
+        config_role=role,
+        attribution=f"Hybrid Transformer Demucs v4 by Rouard, Massa and Défossez / Meta FAIR. {_OWNER_WAIVER}",
+        license_evidence_url=f"{repo}/blob/{revision}/README.md", **_PRIVATE_TERMS,
     )
 
 
@@ -125,20 +139,25 @@ RUNTIME_MODELS = MappingProxyType({
         "mel_band_roformer", "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt", 1_007_816_988,
         "21b9d0958e35b8ebfbe2afe69bbd5444e5ffe2f5d80ae0d583b833d2f3c0d139"),
     "htdemucs_ft_drums": _demucs(
-        "htdemucs_ft", "f7e0c4bc-ba3fe64a.th", 84_141_271, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs_ft_drums"]),
+        "htdemucs_ft", "f7e0c4bc.safetensors",
+        "2c85ab3c62dd6edd8e0b965e38b16fd1cdde357cc25de6b6bc9ce7c83f60925f"),
     "htdemucs_ft_bass": _demucs(
-        "htdemucs_ft", "d12395a8-e57c48e6.th", 84_141_271, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs_ft_bass"]),
+        "htdemucs_ft", "d12395a8.safetensors",
+        "5b01a97567ae9a3178a6236fb520251045c03eb8834bc8c24a4eec11d6c8fb56"),
     "htdemucs_ft_other": _demucs(
-        "htdemucs_ft", "92cfc3b6-ef3bcb9c.th", 84_141_271, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs_ft_other"]),
+        "htdemucs_ft", "92cfc3b6.safetensors",
+        "a241863551f30d01c42bd7b97da40839922ead3acb0f1fcab25682f55b4eeb59"),
     "htdemucs_ft_vocals": _demucs(
-        "htdemucs_ft", "04573f0d-f3cf25b2.th", 84_141_271, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs_ft_vocals"]),
+        "htdemucs_ft", "04573f0d.safetensors",
+        "68854b0d7c2b3274723b5761f6fd9f5aec5f1bcd3f0de7c1669546fdb7871b7c"),
     "htdemucs": _demucs(
-        "htdemucs", "955717e8-8726e21a.th", 84_141_911, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs"]),
+        "htdemucs", "955717e8.safetensors",
+        "d9fa14133cfcc034a6758923bb3a8ca9f8dfd0b582134643bbf83f72c17576dd"),
     "apollo": Artifact(
         "https://huggingface.co/JusperLee/Apollo/resolve/c68bd80fdd9c0d93d2f4a833cb154624f660a561/"
         "pytorch_model.bin", 66_541_845,
         "99d9af7f1ff20e63c393035513a655392818d66b4d7fc23d658175c1f15e8d76",
-        config_role="apollo", **_APOLLO_TERMS),
+        config_role="apollo", allow_omegaconf_config=True, **_APOLLO_TERMS),
 })
 
 
@@ -154,13 +173,13 @@ _MSST_REV = "dfb586a162cf498a7e2b16ae9bf14c58d8b5ec3e"
 _DEMUCS_REV = "e976d93ecc3865e5757426930257e200846a520a"
 _MSST_CONFIG = dict(
     repo="ZFTurbo/Music-Source-Separation-Training", revision=_MSST_REV,
-    code_license="MIT", weights_license="community-unknown", license_status="approved",
+    code_license="MIT", weights_license=_WAIVED_WEIGHTS, license_status="approved",
     attribution="Music Source Separation Training, Copyright (c) 2024 Roman Solovyev (ZFTurbo), MIT",
     license_evidence_url=f"https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/{_MSST_REV}/LICENSE",
 )
 _DEMUCS_CONFIG = dict(
     repo="facebookresearch/demucs", revision=_DEMUCS_REV,
-    code_license="MIT", weights_license="research-only-noncommercial", license_status="approved",
+    code_license="MIT", weights_license=_WAIVED_WEIGHTS, license_status="approved",
     attribution="Demucs, Copyright (c) Meta Platforms, Inc. and affiliates, MIT",
     license_evidence_url=f"https://github.com/facebookresearch/demucs/blob/{_DEMUCS_REV}/LICENSE",
 )
@@ -187,6 +206,7 @@ def check_license_policy(entry: Artifact, *, intended_scope: str = PRIVATE_SCOPE
     """Require explicit approval, evidence and attribution independently of integrity."""
     if (entry.license_status != "approved" or entry.approved_scope != intended_scope
             or intended_scope != PRIVATE_SCOPE or entry.redistributable is not False
+            or (entry.config_role not in (None, "apollo") and entry.owner_waiver is not True)
             or not isinstance(entry.license_evidence_url, str)
             or not entry.license_evidence_url.startswith("https://")
             or not isinstance(entry.attribution, str) or not entry.attribution.strip()):
@@ -250,19 +270,67 @@ def safe_load_yaml(path: str | Path, entry: Artifact):
     snapshot = _read_verified(path, entry)
     import yaml
 
+    if entry in (RUNTIME_CONFIGS.get("bs_roformer"), RUNTIME_CONFIGS.get("mel_band_roformer")):
+        # ViperX marks two sequence fields as Python tuples. Keep SafeLoader's
+        # constructor set untouched and restore only the typed MSST arguments.
+        data = snapshot.getvalue().replace(b": !!python/tuple\n", b":\n")
+        config = yaml.safe_load(io.BytesIO(data))
+        for field in ("freqs_per_bands", "multi_stft_resolutions_window_sizes"):
+            if field in config["model"]:
+                config["model"][field] = tuple(config["model"][field])
+        return config
     return yaml.safe_load(snapshot)
+
+
+def safe_load_safetensors(path: str | Path, entry: Artifact) -> tuple[dict, dict]:
+    """Read tensors and string metadata from the same verified, immutable bytes."""
+    data = _read_verified(path, entry).getvalue()
+    if entry.unsafe_global or not entry.filename.endswith(".safetensors"):
+        raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT")
+    from safetensors.torch import load
+
+    # The in-memory loader validates the file but only returns tensors. The
+    # first little-endian u64 gives the JSON header size, excluding itself.
+    tensors = load(data)
+    header_size = int.from_bytes(data[:8], "little")
+    metadata = json.loads(data[8:8 + header_size]).get("__metadata__", {})
+    return tensors, metadata
+
+
+def _apollo_safe_globals(entry: Artifact):
+    # The flag alone must never extend the loader for a different checkpoint.
+    if entry != RUNTIME_MODELS.get("apollo"):
+        raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT")
+    try:
+        import torch
+        from omegaconf.base import ContainerMetadata, Metadata
+        from omegaconf.dictconfig import DictConfig
+        from omegaconf.listconfig import ListConfig
+        from omegaconf.nodes import AnyNode
+
+        safe_globals = torch.serialization.safe_globals
+        version = torch.torch_version.TorchVersion  # infos.software_versions in apollo/data.pkl
+    except (ImportError, AttributeError) as exc:
+        raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT") from exc
+    if not callable(safe_globals):
+        raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT")
+    # The same model_args also references legacy __builtin__ dict/list/long.
+    # They are outside the approved list: never extend it on a loader error.
+    return safe_globals([defaultdict, Any, DictConfig, ListConfig, ContainerMetadata, Metadata, AnyNode, version])
 
 
 def safe_load_torch(path: str | Path, entry: Artifact, *, loader=None):
     """Load verified CPU weights with torch.load or an equivalent injected loader."""
     snapshot = _read_verified(path, entry)
-    if entry.unsafe_global:
+    if entry.unsafe_global or entry.filename.endswith(".safetensors"):
         raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT")
+    context = _apollo_safe_globals(entry) if entry.allow_omegaconf_config else nullcontext()
     if loader is None:
         import torch
         loader = torch.load
     try:
-        return loader(snapshot, map_location="cpu", weights_only=True)
+        with context:
+            return loader(snapshot, map_location="cpu", weights_only=True)
     except pickle.UnpicklingError as exc:
         raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT") from exc
     except RuntimeError as exc:

@@ -1,7 +1,10 @@
 """Offline v6 pin, policy and pre-deserialization proofs (no torch or GPU needed)."""
+from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import pickle
@@ -9,11 +12,22 @@ import re
 import subprocess
 import sys
 from types import SimpleNamespace
+import typing
 from unittest.mock import ANY, Mock
 
 import pytest
 
 from rnext.cloud import model_manifest as manifest
+
+
+# V6-T6-PRE supersedes only the five historical .th rows of the frozen spec.
+DEMUCS_PINS = {
+    "htdemucs_ft_drums": ("f7e0c4bc", "2c85ab3c62dd6edd8e0b965e38b16fd1cdde357cc25de6b6bc9ce7c83f60925f"),
+    "htdemucs_ft_bass": ("d12395a8", "5b01a97567ae9a3178a6236fb520251045c03eb8834bc8c24a4eec11d6c8fb56"),
+    "htdemucs_ft_other": ("92cfc3b6", "a241863551f30d01c42bd7b97da40839922ead3acb0f1fcab25682f55b4eeb59"),
+    "htdemucs_ft_vocals": ("04573f0d", "68854b0d7c2b3274723b5761f6fd9f5aec5f1bcd3f0de7c1669546fdb7871b7c"),
+    "htdemucs": ("955717e8", "d9fa14133cfcc034a6758923bb3a8ca9f8dfd0b582134643bbf83f72c17576dd"),
+}
 
 
 def test_all_pins_match_frozen_spec_and_exclude_reference_models():
@@ -28,7 +42,17 @@ def test_all_pins_match_frozen_spec_and_exclude_reference_models():
     weight_roles = ("bs_roformer", "mel_band_roformer", "htdemucs_ft_drums", "htdemucs_ft_bass",
                     "htdemucs_ft_other", "htdemucs_ft_vocals", "htdemucs", "apollo")
     config_roles = ("bs_roformer", "mel_band_roformer", "htdemucs_ft", "htdemucs", "apollo")
-    assert [models[role].url for role in weight_roles] == [url for url, _, _ in rows[:8]]
+    for role, (url, _, digest) in zip(weight_roles, rows[:8]):
+        if role in DEMUCS_PINS:
+            assert url.endswith(".th") and manifest.DEMUCS_COMPATIBILITY_EVIDENCE[role].sha256 == digest
+            del expected[url]
+            stem, digest = DEMUCS_PINS[role]
+            repo, rev = (("HTDemucs", "cbc8a9b1a87023b7fd74e7b3412e6321c0eab003") if role == "htdemucs" else
+                         ("HTDemucs-ft", "d74ac89c3a1e874fc78f152555cf4d8533f06cd4"))
+            url = f"https://huggingface.co/adefossez/{repo}/resolve/{rev}/{stem}.safetensors"
+            expected[url] = (84_025_440, digest)
+        assert models[role].url == url
+        assert models[role].unsafe_global is None
     assert [configs[role].source_url for role in config_roles] == [url for url, _, _ in rows[8:]]
     for role, entry in models.items():
         assert entry.config_role == ("htdemucs_ft" if role.startswith("htdemucs_ft_") else role)
@@ -39,11 +63,10 @@ def test_all_pins_match_frozen_spec_and_exclude_reference_models():
             if group is configs:
                 assert re.search(r"/[0-9a-f]{40}/", entry.url)
                 assert re.sub(r"/[0-9a-f]{40}/", "/main/", entry.url) == entry.source_url
-                manifest.check_license_policy(entry)
-            elif entry.filename.endswith(".th"):
-                assert entry.filename.endswith(f"-{entry.sha256[:8]}.th")
+                assert entry.allow_omegaconf_config is False and entry.owner_waiver is False
             else:
                 assert re.search(r"/resolve/[0-9a-f]{40}/", entry.url)
+            manifest.check_license_policy(entry)
             assert type(entry.size_bytes) is int and entry.size_bytes > 0
             assert re.fullmatch(r"[0-9a-f]{64}", entry.sha256)
             assert expected.pop(entry.source_url or entry.url) == (entry.size_bytes, entry.sha256)
@@ -54,10 +77,13 @@ def test_all_pins_match_frozen_spec_and_exclude_reference_models():
     assert not expected
 
 
-def test_only_apollo_has_verified_weight_permission():
+def test_private_weight_waivers_are_distinct_from_apollo_license():
     for role, entry in manifest.RUNTIME_MODELS.items():
         config = manifest.RUNTIME_CONFIGS[entry.config_role]
         assert config.weights_license == entry.weights_license
+        assert entry.license_status == "approved"
+        assert entry.allow_omegaconf_config is (role == "apollo")
+        assert entry.owner_waiver is (role != "apollo")
         if role == "apollo":
             for artifact in (entry, config):
                 assert artifact.code_license == artifact.weights_license == "cc-by-sa-4.0"
@@ -67,26 +93,21 @@ def test_only_apollo_has_verified_weight_permission():
                     "licensed under CC BY-SA 4.0 — https://github.com/JusperLee/Apollo/blob/main/LICENSE")
                 manifest.check_license_policy(artifact)
             continue
-        assert entry.code_license == "MIT" and entry.license_status == "unresolved"
-        if role.startswith("htdemucs"):
-            assert entry.weights_license == "research-only-noncommercial"
-            assert entry.license_evidence_url.endswith("/demucs/issues/384#issuecomment-1262197483")
-            assert entry.unsafe_global == "demucs.htdemucs.HTDemucs"
-        else:
-            assert entry.weights_license == "community-unknown"
-            assert "KitsuneX07/Music_Source_Sepetration_Models/blob/" in entry.license_evidence_url
+        assert entry.code_license == "MIT" and "MIT" not in entry.weights_license
+        assert "Owner-authorized private non-commercial personal use only" in entry.attribution
+        assert "no redistribution" in entry.weights_license
+        repo, path = entry.url.split("/resolve/")
+        assert entry.license_evidence_url == f"{repo}/blob/{path.split('/')[0]}/README.md"
         with pytest.raises(manifest.LicenseUnapproved, match="^LICENSE_UNAPPROVED$"):
-            manifest.check_license_policy(entry)
+            manifest.check_license_policy(replace(entry, owner_waiver=False))
 
 
-def test_demucs_static_evidence_is_immutable_and_bound_to_each_pin():
+def test_demucs_legacy_static_evidence_is_immutable_and_not_a_runtime_pin():
     evidence = manifest.DEMUCS_COMPATIBILITY_EVIDENCE
-    assert set(evidence) == {role for role, model in manifest.RUNTIME_MODELS.items()
-                             if model.filename.endswith(".th")}
+    assert set(evidence) == set(DEMUCS_PINS)
     for role, observation in evidence.items():
-        model = manifest.RUNTIME_MODELS[role]
-        assert observation.sha256 == model.sha256
-        assert observation.unsafe_global == model.unsafe_global == "demucs.htdemucs.HTDemucs"
+        assert observation.sha256 != manifest.RUNTIME_MODELS[role].sha256
+        assert observation.unsafe_global == "demucs.htdemucs.HTDemucs"
         assert observation.verified_date == "2026-12-21"
         assert "pickletools.genops" in observation.method
         assert (observation.member, observation.opcode_offset) == ("archive/data.pkl", 18)
@@ -210,8 +231,9 @@ else:
     {"license_evidence_url": ""}, {"license_evidence_url": None},
     {"attribution": None}, {"attribution": "  "}, {"redistributable": True},
 ])
-def test_integrity_does_not_authorize_use(tmp_path, change):
-    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS["apollo"], b"valid bytes")
+@pytest.mark.parametrize("role", ["apollo", "htdemucs", "bs_roformer"])
+def test_integrity_does_not_authorize_use(tmp_path, change, role):
+    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS[role], b"valid bytes")
     denied = replace(entry, **change)
     manifest.verify_artifact(path, denied)
     with pytest.raises(manifest.LicenseUnapproved, match="^LICENSE_UNAPPROVED$"):
@@ -223,13 +245,16 @@ def test_a_different_intended_scope_is_denied():
         manifest.check_license_policy(manifest.RUNTIME_MODELS["apollo"], intended_scope="commercial")
 
 
-@pytest.mark.parametrize("kind", ["yaml", "torch"])
+@pytest.mark.parametrize("kind", ["yaml", "torch", "safetensors"])
 @pytest.mark.parametrize("defect", ["size", "digest", "license", "missing", "symlink"])
 def test_no_parser_or_loader_runs_before_both_gates(tmp_path, monkeypatch, kind, defect):
     spy = Mock(side_effect=AssertionError("premature deserialization"))
     if kind == "yaml":
         monkeypatch.setitem(sys.modules, "yaml", SimpleNamespace(safe_load=spy))
         load, template = manifest.safe_load_yaml, manifest.RUNTIME_CONFIGS["apollo"]
+    elif kind == "safetensors":
+        monkeypatch.setitem(sys.modules, "safetensors.torch", SimpleNamespace(load=spy))
+        load, template = manifest.safe_load_safetensors, manifest.RUNTIME_MODELS["htdemucs"]
     else:
         monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=spy))
         load, template = manifest.safe_load_torch, manifest.RUNTIME_MODELS["apollo"]
@@ -256,7 +281,7 @@ def test_no_parser_or_loader_runs_before_both_gates(tmp_path, monkeypatch, kind,
 @pytest.mark.parametrize("kind", ["yaml", "torch", "injected_torch"])
 @pytest.mark.parametrize("mutation", ["replace", "overwrite"])
 def test_loaders_consume_only_verified_bytes_after_disk_mutation(tmp_path, monkeypatch, kind, mutation):
-    template = manifest.RUNTIME_CONFIGS["apollo"] if kind == "yaml" else manifest.RUNTIME_MODELS["apollo"]
+    template = manifest.RUNTIME_CONFIGS["apollo"] if kind == "yaml" else manifest.RUNTIME_MODELS["bs_roformer"]
     data = b"model: {}\n" if kind == "yaml" else b"x" * (1024 * 1024) + b"weights"
     path, entry = _local(tmp_path, template, data)
     changed = b"!" * len(data)
@@ -290,19 +315,126 @@ def test_loaders_consume_only_verified_bytes_after_disk_mutation(tmp_path, monke
         loader.assert_called_once_with(ANY, map_location="cpu", weights_only=True)
 
 
-@pytest.mark.parametrize("error", [pickle.UnpicklingError("unsafe"), RuntimeError("Unsupported global: GLOBAL")])
-def test_weights_only_failure_has_no_pickle_retry(tmp_path, error):
+@pytest.mark.parametrize("role", ["bs_roformer", "mel_band_roformer"])
+def test_viperx_yaml_keeps_safe_loader_and_restores_msst_tuple_inputs(tmp_path, monkeypatch, role):
+    data = b"model:\n  multi_stft_resolutions_window_sizes: !!python/tuple\n  - 4096\n  - 2048\n"
+    if role == "bs_roformer":
+        data += b"  freqs_per_bands: !!python/tuple\n    - 2\n    - 2\n"
+    path, entry = _local(tmp_path, manifest.RUNTIME_CONFIGS[role], data)
+    monkeypatch.setattr(manifest, "RUNTIME_CONFIGS", {**manifest.RUNTIME_CONFIGS, role: entry})
+
+    def safe_load(snapshot):
+        assert snapshot.read() == data.replace(b" !!python/tuple", b"")
+        model = {"multi_stft_resolutions_window_sizes": [4096, 2048]}
+        if role == "bs_roformer":
+            model["freqs_per_bands"] = [2, 2]
+        return {"model": model}
+
+    monkeypatch.setitem(sys.modules, "yaml", SimpleNamespace(safe_load=safe_load))
+    model = manifest.safe_load_yaml(path, entry)["model"]
+    assert model["multi_stft_resolutions_window_sizes"] == (4096, 2048)
+    if role == "bs_roformer":
+        assert model["freqs_per_bands"] == (2, 2)
+
+
+def test_safetensors_metadata_and_tensors_share_one_verified_open(tmp_path, monkeypatch):
+    metadata = {"kwargs": '{"channels": 48}', "args": "[]"}
+    header = json.dumps({"__metadata__": metadata, "x": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}})
+    data = len(header).to_bytes(8, "little") + header.encode() + b"x"
+    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS["htdemucs"], data)
+    read_verified = manifest._read_verified
+
+    def remove_after_verification(*args):
+        snapshot = read_verified(*args)
+        assert isinstance(snapshot, io.BytesIO)
+        path.unlink()
+        return snapshot
+
+    loader = Mock(return_value={"x": 120})
+    monkeypatch.setattr(manifest, "_read_verified", remove_after_verification)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", SimpleNamespace(load=loader))
+    assert manifest.safe_load_safetensors(path, entry) == ({"x": 120}, metadata)
+    loader.assert_called_once_with(data)
+    path.write_bytes(data)
+    with pytest.raises(manifest.UnsafeCheckpointFormat):
+        manifest.safe_load_torch(path, entry, loader=pytest.fail)
+
+
+@pytest.fixture
+def apollo_loader(tmp_path, monkeypatch):
     path, entry = _local(tmp_path, manifest.RUNTIME_MODELS["apollo"], b"weights")
+    monkeypatch.setattr(manifest, "RUNTIME_MODELS", {**manifest.RUNTIME_MODELS, "apollo": entry})
+    expected = [defaultdict, typing.Any]
+    for module, names in [("omegaconf.dictconfig", ["DictConfig"]), ("omegaconf.listconfig", ["ListConfig"]),
+                          ("omegaconf.base", ["ContainerMetadata", "Metadata"]), ("omegaconf.nodes", ["AnyNode"])]:
+        classes = {name: type(name, (), {}) for name in names}
+        monkeypatch.setitem(sys.modules, module, SimpleNamespace(**classes))
+        expected.extend(classes.values())
+    expected.append(type("TorchVersion", (), {}))
+    active = []
+
+    @contextmanager
+    def safe_globals(allowed):
+        assert len(allowed) == len(expected) and set(allowed) == set(expected)
+        active.extend(allowed)
+        try:
+            yield
+        finally:
+            active.clear()
+
+    torch = SimpleNamespace(serialization=SimpleNamespace(safe_globals=safe_globals),
+                            torch_version=SimpleNamespace(TorchVersion=expected[-1]))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    return path, entry, torch, active
+
+
+def test_only_apollo_uses_scoped_metadata_globals(apollo_loader, tmp_path):
+    path, entry, torch, active = apollo_loader
+
+    def consume(snapshot, *, map_location, weights_only):
+        assert active and map_location == "cpu" and weights_only is True
+        return snapshot.read()
+
+    def raw(snapshot, **kwargs):
+        assert not active and kwargs == {"weights_only": True, "map_location": "cpu"}
+        return snapshot.read()
+
+    torch.load = Mock(side_effect=consume)
+    assert manifest.safe_load_torch(path, entry) == b"weights"
+    assert not active
+    torch.load.assert_called_once()
+    for role, other in manifest.RUNTIME_MODELS.items():
+        if role == "apollo":
+            continue
+        other_path, other = _local(tmp_path, other, b"weights")
+        with pytest.raises(manifest.UnsafeCheckpointFormat, match="^UNSAFE_CHECKPOINT_FORMAT$"):
+            manifest.safe_load_torch(other_path, replace(other, allow_omegaconf_config=True), loader=pytest.fail)
+        if role.endswith("roformer"):
+            assert manifest.safe_load_torch(other_path, other, loader=raw) == b"weights"
+
+
+def test_apollo_fails_closed_without_safe_globals(apollo_loader):
+    path, entry, torch, active = apollo_loader
+    del torch.serialization.safe_globals
+    with pytest.raises(manifest.UnsafeCheckpointFormat, match="^UNSAFE_CHECKPOINT_FORMAT$"):
+        manifest.safe_load_torch(path, entry, loader=pytest.fail)
+    assert not active
+
+
+@pytest.mark.parametrize("error", [pickle.UnpicklingError("Unsupported global: GLOBAL builtins.dict"),
+                                   RuntimeError("Unsupported global: GLOBAL other.Class")])
+def test_weights_only_failure_has_no_pickle_retry(apollo_loader, error):
+    path, entry, _, active = apollo_loader
     loader = Mock(side_effect=error)
     with pytest.raises(manifest.UnsafeCheckpointFormat, match="^UNSAFE_CHECKPOINT_FORMAT$") as caught:
         manifest.safe_load_torch(path, entry, loader=loader)
-    assert caught.value.__cause__ is error
+    assert caught.value.__cause__ is error and not active
     loader.assert_called_once_with(ANY, map_location="cpu", weights_only=True)
     assert isinstance(loader.call_args.args[0], io.BytesIO)
 
 
 def test_unrelated_torch_error_is_not_relabelled_or_retried(tmp_path):
-    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS["apollo"], b"weights")
+    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS["bs_roformer"], b"weights")
     loader = Mock(side_effect=RuntimeError("global memory exhausted"))
     with pytest.raises(RuntimeError, match="global memory exhausted"):
         manifest.safe_load_torch(path, entry, loader=loader)
@@ -310,8 +442,10 @@ def test_unrelated_torch_error_is_not_relabelled_or_retried(tmp_path):
 
 
 @pytest.mark.parametrize("role", manifest.DEMUCS_COMPATIBILITY_EVIDENCE)
-def test_demucs_format_remains_blocked_even_after_license_clearance(tmp_path, monkeypatch, role):
-    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS[role], b"weights")
+def test_legacy_demucs_format_remains_blocked_even_after_license_clearance(tmp_path, monkeypatch, role):
+    legacy = replace(manifest.RUNTIME_MODELS[role], url="https://example.invalid/legacy.th",
+                     unsafe_global=manifest.DEMUCS_COMPATIBILITY_EVIDENCE[role].unsafe_global)
+    path, entry = _local(tmp_path, legacy, b"weights")
     cleared = replace(entry, license_status="approved")
     loader = Mock()
     with pytest.raises(manifest.UnsafeCheckpointFormat, match="^UNSAFE_CHECKPOINT_FORMAT$"):
@@ -323,6 +457,17 @@ def test_demucs_format_remains_blocked_even_after_license_clearance(tmp_path, mo
     monkeypatch.setattr(manifest, "RUNTIME_CONFIGS", {entry.config_role: yaml})
     with pytest.raises(manifest.UnsafeCheckpointFormat, match="^UNSAFE_CHECKPOINT_FORMAT$"):
         manifest.verify_all_required({path.name: path, config.name: config}, role)
+
+
+def test_all_eight_roles_pass_preflight_with_matching_files(tmp_path, monkeypatch):
+    paths = {}
+    for name in ("RUNTIME_MODELS", "RUNTIME_CONFIGS"):
+        local = {}
+        for role, entry in getattr(manifest, name).items():
+            paths[entry.filename], local[role] = _local(tmp_path, entry, entry.filename.encode())
+        monkeypatch.setattr(manifest, name, local)
+    for role in manifest.RUNTIME_MODELS:
+        manifest.verify_all_required(paths, role)
 
 
 @pytest.mark.parametrize("which", ["model", "config"])

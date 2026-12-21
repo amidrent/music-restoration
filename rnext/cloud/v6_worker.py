@@ -6,6 +6,7 @@ Backends consume verified CPU state dictionaries, never checkpoint filenames.
 """
 from __future__ import annotations
 
+from fractions import Fraction
 import gc
 import json
 import math
@@ -121,6 +122,16 @@ def _verified_paths(roles, entries, directory, fetch):
     return paths
 
 
+def _htdemucs_kwargs(metadata):
+    """Decode the author's JSON constructor arguments, never a class name."""
+    def decode(obj):
+        if obj.get('_type') == 'fraction':
+            return Fraction(obj['numerator'], obj['denominator'])
+        return obj
+
+    return json.loads(metadata['kwargs'], object_hook=decode)
+
+
 class _CudaBackend:
     """VM model classes must be provisioned locally; no pretrained/Hub loaders."""
 
@@ -141,19 +152,21 @@ class _CudaBackend:
         torch = self.torch
         if role == 'apollo':
             from look2hear.models import Apollo
-            model = Apollo(**config['audionet']['audionet_config'])
-        elif role == 'bs_roformer':
-            from models.bs_roformer import BSRoformer
-            model = BSRoformer(**config['model'])
-        elif role == 'mel_band_roformer':
-            from models.bs_roformer import MelBandRoformer
-            model = MelBandRoformer(**config['model'])
+            # The pinned YAML also has a Hydra _target_; never resolve it or
+            # use the checkpoint's model_args to select a class or parameters.
+            model = Apollo(**{key: config['model'][key] for key in ('sr', 'win', 'feature_dim', 'layer')})
+            weights = weights['state_dict']
+        elif role in ('bs_roformer', 'mel_band_roformer'):
+            from models import bs_roformer
+            cls = bs_roformer.BSRoformer if role == 'bs_roformer' else bs_roformer.MelBandRoformer
+            model = cls(**config['model'])
+            weights = weights.get('state_dict', weights)
         elif role.startswith('htdemucs'):
             from demucs.htdemucs import HTDemucs
-            model = HTDemucs(sources=['drums', 'bass', 'other', 'vocals'])
+            model = HTDemucs(**_htdemucs_kwargs(config))
         else:
             raise ValueError('unsupported model role')
-        model.load_state_dict(weights.get('state_dict', weights), strict=True)
+        model.load_state_dict(weights, strict=True)
         model.eval().to('cuda')
 
         @torch.inference_mode()
@@ -170,9 +183,10 @@ class _CudaBackend:
                         for name, stem in zip(model.sources, y)
                         if role == 'htdemucs' or role == 'htdemucs_ft_' + name}
             y = model(x[None].to('cuda'))
-            if y.shape[-2:] != x.shape or y.numel() != x.numel():
+            # The single-stem RoFormers drop the stem axis, matching Apollo's (B, 2, T).
+            if y.shape != (1, *x.shape):
                 raise ValueError('unexpected model channels or frame count')
-            return y.reshape_as(x).cpu().numpy().T
+            return y[0].cpu().numpy().T
 
         return infer
 
@@ -210,12 +224,17 @@ def overlap_add(stereo, infer):
 
 def _stage(role, x, sr, paths, backend):
     weight = pins.RUNTIME_MODELS[role]
-    yaml = pins.RUNTIME_CONFIGS[weight.config_role]
     stereo = to_stereo(resample_audio(x, sr, MODEL_SR))
     model = None
     try:
-        config = pins.safe_load_yaml(paths[yaml.filename], yaml)
-        weights = pins.safe_load_torch(paths[weight.filename], weight, loader=backend.load_weights)
+        if weight.filename.endswith('.safetensors'):
+            # The paired YAML is preflighted with the whole pipeline. For the
+            # individual HTDemucs shard, constructor kwargs live in its header.
+            weights, config = pins.safe_load_safetensors(paths[weight.filename], weight)
+        else:
+            yaml = pins.RUNTIME_CONFIGS[weight.config_role]
+            config = pins.safe_load_yaml(paths[yaml.filename], yaml)
+            weights = pins.safe_load_torch(paths[weight.filename], weight, loader=backend.load_weights)
         model = backend.load_model(role, config, weights)
         del weights
         if role.startswith('htdemucs'):

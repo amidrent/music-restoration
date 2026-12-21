@@ -28,7 +28,8 @@ if globals().get("__package__"):
 _DEMUCS_PIN = 'demucs==4.0.1'
 _MSST_REPO = 'https://github.com/ZFTurbo/Music-Source-Separation-Training'
 _MSST_REVISION = 'aef04b2e52fb3beaf25e333199f5a7236e628e7b'
-_ROFORMER_DEPS = ('ml_collections==0.1.1', 'omegaconf==2.3.0', 'beartype==0.14.1',
+_OMEGACONF_PIN = 'omegaconf==2.3.0'
+_ROFORMER_DEPS = ('ml_collections==0.1.1', _OMEGACONF_PIN, 'beartype==0.14.1',
                   'rotary_embedding_torch==0.3.5', 'einops==0.8.1', 'librosa==0.10.2.post1')
 
 STEM_TASKS = ('demucs', 'bs_roformer')
@@ -589,10 +590,12 @@ def _prepare_v6_runtime(scratch, roles):
     roformer = any(role in ('bs_roformer', 'mel_band_roformer') for role in roles)
     packages = []
     if any(role.startswith('htdemucs') for role in roles):
-        packages.append(_DEMUCS_PIN)
+        packages.extend((_DEMUCS_PIN, 'safetensors==0.5.3'))
     if roformer:
         _checkout_msst(scratch / 'msst')
         packages.extend(_ROFORMER_DEPS)
+    elif 'apollo' in roles:
+        packages.append(_OMEGACONF_PIN)
     if packages:
         # Use the architecture packages only, never their pretrained loaders.
         subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', *packages], check=True)

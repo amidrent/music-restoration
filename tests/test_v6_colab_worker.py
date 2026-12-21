@@ -1,6 +1,9 @@
 """Offline v6 pin, PCM, packed worker, teardown and cumulative T4 ledger proofs."""
 import ast
+from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import replace
+from fractions import Fraction
 import hashlib
 import importlib.metadata
 import json
@@ -44,6 +47,12 @@ def source(tmp_path):
     return track(tmp_path / '001.wav')
 
 
+def demucs_metadata():
+    return {'klass': 'demucs.htdemucs.HTDemucs', 'args': '[]', 'kwargs': json.dumps({
+        'sources': ['drums', 'bass', 'other', 'vocals'], 'channels': 48, 'bottom_channels': 512,
+        'segment': {'_type': 'fraction', 'numerator': 39, 'denominator': 5}})}
+
+
 @pytest.fixture
 def models(tmp_path, monkeypatch):
     """Pin tiny inert bytes, not production weights. Exercise both real snapshot gates."""
@@ -51,16 +60,30 @@ def models(tmp_path, monkeypatch):
     directory.mkdir()
 
     def pin(entry, data):
+        if entry.filename.endswith('.safetensors'):
+            header = json.dumps({'__metadata__': demucs_metadata()}).encode()
+            data = len(header).to_bytes(8, 'little') + header + data
         (directory / entry.filename).write_bytes(data)
-        return replace(entry, size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
-                       license_status='approved', unsafe_global=None)
+        return replace(entry, size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+    def tensors(data):
+        offset = 8 + int.from_bytes(data[:8], 'little')
+        return data[offset:].decode()
 
     monkeypatch.setattr(pins, 'RUNTIME_MODELS', {role: pin(entry, role.encode())
                                                for role, entry in pins.RUNTIME_MODELS.items()})
-    monkeypatch.setattr(pins, 'RUNTIME_CONFIGS', {role: pin(entry, json.dumps({'role': role}).encode())
+    monkeypatch.setattr(pins, 'RUNTIME_CONFIGS', {role: pin(entry, json.dumps({'role': role, 'model': {}}).encode())
                                                 for role, entry in pins.RUNTIME_CONFIGS.items()})
-    # JSON is a YAML subset. Only the VM needs the optional PyYAML parser.
+    # JSON is a YAML subset. The optional VM libraries are not host dependencies.
     monkeypatch.setitem(sys.modules, 'yaml', SimpleNamespace(safe_load=json.load))
+    monkeypatch.setitem(sys.modules, 'safetensors.torch', SimpleNamespace(load=tensors))
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(Tensor=type('Tensor', (), {}),
+                                                             serialization=SimpleNamespace(safe_globals=nullcontext),
+                                                             torch_version=SimpleNamespace(TorchVersion=str)))
+    monkeypatch.setitem(sys.modules, 'omegaconf.base', SimpleNamespace(ContainerMetadata=object, Metadata=object))
+    monkeypatch.setitem(sys.modules, 'omegaconf.dictconfig', SimpleNamespace(DictConfig=object))
+    monkeypatch.setitem(sys.modules, 'omegaconf.listconfig', SimpleNamespace(ListConfig=object))
+    monkeypatch.setitem(sys.modules, 'omegaconf.nodes', SimpleNamespace(AnyNode=object))
     return directory
 
 
@@ -78,7 +101,11 @@ class Backend:
         return snapshot.read().decode()
 
     def load_model(self, role, config, weights):
-        assert config['role'] == pins.RUNTIME_MODELS[role].config_role and role == weights
+        assert role == weights
+        if role.startswith('htdemucs'):
+            assert config == demucs_metadata()
+        else:
+            assert config['role'] == pins.RUNTIME_MODELS[role].config_role
         assert self.last is None or self.last() is None, 'two models resident together'
         self.events.append(role)
 
@@ -177,9 +204,13 @@ def test_duration_checked_before_vm_model_or_decoder(tmp_path, monkeypatch):
     assert json.loads((out / 'worker_report.json').read_text())['error'] == 'TRACK_TOO_LONG'
 
 
-def test_production_stem_licenses_fail_before_spend(tmp_path, source):
+def test_revoked_stem_waiver_fails_before_spend(tmp_path, source, monkeypatch):
+    monkeypatch.setattr(pins, 'RUNTIME_MODELS', dict(pins.RUNTIME_MODELS))
     with State(tmp_path / 'state') as state:
         for mode in ('roformer_htdemucs', 'htdemucs_only'):
+            roles, _ = v6.required_models(STEM, {'mode': mode})
+            role = roles[-1]
+            pins.RUNTIME_MODELS[role] = replace(pins.RUNTIME_MODELS[role], owner_waiver=False)
             with pytest.raises(pins.LicenseUnapproved, match='LICENSE_UNAPPROVED'):
                 gpu.run_v6_task(state, 'job', mode, source, tmp_path / 'out', task=STEM,
                                 job_cu_cap_micro=8*CU, max_alloc_cu_micro=4*CU,
@@ -237,18 +268,20 @@ class OfflineProvision:
         return pins.RUNTIME_CONFIGS['apollo'].url.split('/')[-3]
 
 
-@pytest.mark.parametrize('roles', [v6.MODES['roformer_htdemucs'], v6.MODES['htdemucs_only'], ('mel_band_roformer',)])
-def test_clean_vm_provisions_and_imports_only_required_stem_classes(tmp_path, monkeypatch, models, roles):
+@pytest.mark.parametrize('roles', [v6.MODES['roformer_htdemucs'], v6.MODES['htdemucs_only'],
+                                   ('mel_band_roformer',), ('apollo',)])
+def test_clean_vm_provisions_and_imports_only_required_model_classes(tmp_path, monkeypatch, models, roles):
     setup = OfflineProvision(monkeypatch)
     monkeypatch.setattr(worker, 'subprocess', setup)
     monkeypatch.syspath_prepend(str(tmp_path))
     worker._prepare_v6_runtime(tmp_path, roles)
-    need_roformer = roles != ('htdemucs',)
+    need_roformer = any(role.endswith('roformer') for role in roles)
     need_demucs = any(role.startswith('htdemucs') for role in roles)
     if need_demucs:
         assert setup.installed['demucs'] == '4.0.1'
+        assert setup.installed['safetensors'] == '0.5.3'
     else:
-        assert 'demucs' not in setup.installed
+        assert 'demucs' not in setup.installed and 'safetensors' not in setup.installed
     if need_roformer:
         assert setup.installed['beartype'] == '0.14.1'
         assert setup.installed['rotary_embedding_torch'] == '0.3.5'
@@ -256,6 +289,8 @@ def test_clean_vm_provisions_and_imports_only_required_stem_classes(tmp_path, mo
         assert setup.commands[0][:2] == ['git', 'clone']
         assert setup.commands[1][-2:] == ['rev-parse', 'HEAD']
         assert sys.path[0] == str(tmp_path / 'msst') == setup.commands[0][-1]
+    elif 'apollo' in roles:
+        assert setup.installed['omegaconf'] == '2.3.0' and 'beartype' not in setup.installed
     else:
         assert not any(cmd[0] == 'git' for cmd in setup.commands)
         assert 'beartype' not in setup.installed
@@ -264,9 +299,24 @@ def test_clean_vm_provisions_and_imports_only_required_stem_classes(tmp_path, mo
     # pretrained loader or an injected separator implementation.
     loads = []
 
+    class Tensor(np.ndarray):
+        def to(self, device):
+            assert device == 'cuda'
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
     class Model:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
+
+        def __call__(self, batch):
+            assert batch.shape == (1, 2, 4410)
+            return batch
 
         def load_state_dict(self, weights, *, strict):
             assert strict is True
@@ -280,18 +330,43 @@ def test_clean_vm_provisions_and_imports_only_required_stem_classes(tmp_path, mo
 
     cuda = SimpleNamespace(is_available=lambda: True, get_device_name=lambda n: 'T4')
     monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(cuda=cuda, load=pytest.fail, __version__='fixture',
+                                                             from_numpy=lambda x: x.view(Tensor),
                                                              inference_mode=lambda: lambda fn: fn))
     if need_demucs:
         monkeypatch.setitem(sys.modules, 'demucs.htdemucs', SimpleNamespace(HTDemucs=Model))
     if need_roformer:
         cls = 'BSRoformer' if 'bs_roformer' in roles else 'MelBandRoformer'
         monkeypatch.setitem(sys.modules, 'models.bs_roformer', SimpleNamespace(**{cls: Model}))
+    if 'apollo' in roles:
+        monkeypatch.setitem(sys.modules, 'look2hear.models', SimpleNamespace(Apollo=Model))
     backend = v6._CudaBackend()
     for role in roles:
-        backend.load_model(role, {'model': {'stereo': True}}, {'state_dict': role})
-    assert [weight for _, weight in loads] == list(roles)
-    for params, role in loads:
-        assert ('sources' in params) == role.startswith('htdemucs')
+        state = OrderedDict([(role, object())])
+        weights = state
+        if role.startswith('htdemucs'):
+            config = demucs_metadata()
+        elif role == 'apollo':
+            config = {'model': dict(_target_='look2hear.models.apollo.Apollo', sr=44100, win=20, feature_dim=256, layer=6)}
+            weights = dict(model_name='Apollo', state_dict=state, model_args=object(), infos={})
+        else:
+            config = {'model': {'stereo': True, 'num_stems': 1}}
+            if role == 'mel_band_roformer':
+                weights = {'state_dict': state}
+        infer = backend.load_model(role, config, weights)
+        params, loaded = loads[-1]
+        assert loaded is state
+        if role.startswith('htdemucs'):
+            assert params == dict(sources=['drums', 'bass', 'other', 'vocals'], channels=48,
+                                  bottom_channels=512, segment=Fraction(39, 5))
+            assert isinstance(params['segment'], Fraction)
+        else:
+            if role == 'apollo':
+                assert params == dict(sr=44100, win=20, feature_dim=256, layer=6)
+            else:
+                assert params == config['model']
+            stereo = np.arange(8820, dtype=np.float32).reshape(4410, 2)
+            np.testing.assert_array_equal(infer(stereo), stereo)
+    assert len(loads) == len(roles)
 
 
 def test_bad_msst_revision_or_installed_version_never_enters_import_path(tmp_path, models, monkeypatch):
@@ -307,9 +382,9 @@ def test_bad_msst_revision_or_installed_version_never_enters_import_path(tmp_pat
 
 
 def test_vm_refuses_different_apollo_source_before_checkout(tmp_path, monkeypatch):
-    calls = []
-    transport = SimpleNamespace(run=lambda cmd, **kw: calls.append(cmd),
-                                check_output=lambda cmd, **kw: '0' * 40)
+    transport = OfflineProvision(monkeypatch)
+    transport.check_output = lambda cmd, **kw: '0' * 40
+    calls = transport.commands
     monkeypatch.setattr(worker, 'subprocess', transport)
     with pytest.raises(RuntimeError, match='unexpected Apollo source revision'):
         worker._prepare_v6_runtime(tmp_path, ('apollo',))
@@ -709,6 +784,27 @@ def test_uncertain_charge_or_shutdown_keeps_full_reservation_and_blocks(tmp_path
             cli.run(state, source, key='two')
         assert not cli.pending.exists() and cli.calls.count('new') == 1
         assert state.exposure('job', 'CU') == 4*CU
+
+
+def test_failed_v6_report_surfaces_worker_code_before_artifact_validation(tmp_path, source, cli):
+    execute = cli.execute
+
+    def reject(*args, **kwargs):
+        raise pickle.UnpicklingError('Unsupported global')
+
+    def completed_cell(script):
+        # A completed CLI transport can still carry a failed notebook report.
+        with pytest.raises(pins.UnsafeCheckpointFormat):
+            execute(script)
+
+    cli.backend.load_weights = reject
+    cli.execute = completed_cell
+    with State(tmp_path / 'state') as state:
+        with pytest.raises(runner.ColabError, match='^v6 worker failed: UNSAFE_CHECKPOINT_FORMAT$'):
+            cli.run(state, source)
+        assert cli.calls.count('download') == 1
+        assert cli.calls[-2:] == ['stop', 'sessions'] and not cli.pending.exists()
+        assert state.answers('job', 'CU')['one']['status'] == 'failed'
 
 
 def test_worker_oom_propagates_to_teardown_and_failed_ledger(tmp_path, source, cli):

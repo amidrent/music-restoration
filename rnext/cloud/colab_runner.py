@@ -742,9 +742,10 @@ def _execute_plan(plan, pack_parts, transfer_dir, runner):
                 if step.stage == 'download_report':
                     report = _read_report(Path(step.cmd[-1]))
                     if plan.task in V6_TASKS:
+                        if report.get('status') != 'ok':
+                            raise ColabError(f"v6 worker failed: {report.get('error', 'unknown')}")
                         artifacts = report.get('artifacts')
-                        if (report.get('status') != 'ok' or not isinstance(artifacts, dict)
-                                or set(artifacts) != set(plan.output_names)
+                        if (not isinstance(artifacts, dict) or set(artifacts) != set(plan.output_names)
                                 or not all(isinstance(row, dict) for row in artifacts.values())):
                             raise ColabError('invalid v6 artifact table')
                         sizes = {name: row.get('bytes') for name, row in artifacts.items()}
