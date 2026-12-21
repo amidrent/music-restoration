@@ -94,7 +94,9 @@ details{color:var(--sub);font-size:14px}summary{cursor:pointer;color:var(--teal)
 summary:focus-visible,a:focus-visible,button:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
 main{overflow-wrap:anywhere}
 .recipe{padding-left:1.4em;margin:.5em 0 1em}.recipe code{color:var(--teal)}
-.hf-badge{display:inline-block;border:1px solid currentColor;border-radius:4px;padding:2px 7px;color:#ffd497}
+.hf-badge,.badge{display:inline-block;border:1px solid currentColor;border-radius:4px;padding:2px 7px;color:#ffd497}
+.badge{font-size:14px;font-weight:600}.fidelity{color:var(--teal)}.second{color:#b7cdfc}
+.recipe ul{margin:.4em 0;padding-left:1.2em}figure,.recipe,.badge{break-inside:avoid}
 body.blind .measurement,main:target .measurement,body:not(.blind) .blind-only{display:none}
 nav,.ballot{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:20px 0}
 button{cursor:pointer;font:600 14px system-ui;padding:11px 17px;color:var(--paper);
@@ -192,11 +194,56 @@ def _ballot(track, checksum):
             + "</div>")
 
 
+def _fidelity(gate):
+    status = 'Pass' if gate['passed'] else 'Failed'
+    if gate['skipped_identity']:
+        status = 'Bit-exact identity'
+    labels = {'lag_ms': 'Lag (ms)', 'onset_r': 'Onset r', 'chroma_cos': 'Chroma cosine',
+              'obs_band_rms_db': 'Band gap (dB)', 'corr_delta': 'L/R Δ'}
+    stats = [(title, _fmt(gate['metrics'][key])) for key, title in labels.items() if key in gate['metrics']]
+    return (f'<p><span class="badge fidelity" data-check="anti_hallucination">'
+            f'Anti-hallucination · {escape(gate["mode"])} · {status}</span></p>' + (_stats(stats) if stats else ''))
+
+
+def _companion(row):
+    files = row['preview_artifacts']
+    return ('<h3>Apollo companion</h3><p><span class="badge" data-kind="apollo_rescue">'
+            'Synthesized Codec Rescue · CC BY-SA 4.0 · Not Original Restoration</span></p>'
+            f'<p>{escape(row["attribution"])}</p>' + _fidelity(row['anti_hallucination'])
+            + f'<p><a href="{escape(files["derivative_flac"])}">Companion FLAC</a> · '
+              f'<a href="{escape(files["sidecar_json"])}">Sidecar JSON</a></p>')
+
+
+def _second_opinion(result):
+    status = result.get('verdict', result['status'])
+    return (f'<p><span class="badge second" data-check="second_critic">Second critic · '
+            f'{escape(result["model"])} · {escape(status)}</span> {escape(result.get("evidence", ""))}</p>')
+
+
+def _stem_recipe(params):
+    lines = []
+    for stem, recipe in params['stem_recipes'].items():
+        edits = []
+        for name, values in recipe.items():
+            if name == 'gain_db':
+                edits.append(f'gain_db={values:+g} dB')
+            else:
+                fields = ', '.join(f'{k}={v}' for k, v in values.items())
+                edits.append(name + (f' ({fields})' if fields else ''))
+        if edits:
+            lines.append(f'<li>{escape(stem)} · <code>{escape(", ".join(edits))}</code></li>')
+    detail = '<ul>' + ''.join(lines) + '</ul>' if lines else ' · Identity'
+    return f'<li><code>stem_mix</code> · {escape(params["mode"])}{detail}</li>'
+
+
 def _agent_details(row):
     """Only render escaped, public recipe data inside the measurements panel."""
     def recipe(steps):
         items = []
         for step in steps:
+            if step['tool'] == 'stem_mix':
+                items.append(_stem_recipe(step['params']))
+                continue
             params = ", ".join(f"{k}={v}" for k, v in step["params"].items())
             label = step["tool"] + (f" ({params})" if params else "")
             items.append(f'<li><code translate="no">{escape(label)}</code></li>')
@@ -210,7 +257,17 @@ def _agent_details(row):
             for trial in rejected:
                 reason = ", ".join([trial["reason"], *trial.get("defects", [])]).replace("_", " ")
                 parts.append(f'<p>{escape(trial["scope"])} · {escape(reason)}</p>' + recipe(trial["steps"]))
+                if second := trial.get('second_critic'):
+                    parts.append(_second_opinion(second))
             parts.append('</details>')
+    if gate := row.get('anti_hallucination'):
+        parts.append(_fidelity(gate))
+    if second := row.get('second_critic'):
+        primary = row['critic']
+        parts.append(f'<p>Primary critic · {escape(primary["model"])} · {escape(primary["verdict"])}</p>')
+        parts.append(_second_opinion(second))
+    if companion := row.get('apollo_rescue'):
+        parts.append(_companion(companion))
     if row.get("synthesized_hf_band"):
         parts.append('<p><code class="hf-badge" translate="no">synthesized_hf_band</code> '
                      'Preview only. The synthesized band is not part of the master.</p>')
@@ -219,7 +276,20 @@ def _agent_details(row):
 
 def html_report(doc, target: Path):
     """Render a standalone local HTML index. All untrusted album text is escaped."""
-    agent = doc.get("schema") == "mr-album/v5"
+    if doc.get('companion_only'):
+        title = escape(doc['album'])
+        sections = ''.join(f'<section><h2>Track {escape(row["track_id"])}</h2>{_companion(row)}</section>'
+                           for row in doc['tracks'])
+        target.write_text(f'''<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>{title} · Apollo companions</title><style>{STYLE}</style><main><h1>{title}</h1>
+<p>Companions only. No restored master was created.</p>{sections}
+<section><a href="report.json">Full measurements</a> · <a href="SHA256SUMS">File checksums</a></section>
+</main></html>''', encoding='utf-8')
+        return
+    agent = doc.get("schema") in ("mr-album/v5", "mr-album/v6")
+    version = 6 if doc.get('schema') == 'mr-album/v6' else 5 if agent else 4
 
     def media(name, mime):
         if not agent:
@@ -255,7 +325,7 @@ def html_report(doc, target: Path):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{script_hash}'; img-src {media_policy}; media-src {media_policy}">
 <title>{title} · Mastering report</title><style>{STYLE}</style><main id="blind">
-<header><div><div class="kicker">Mastering report &nbsp; / &nbsp; MR {5 if agent else 4}</div>
+<header><div><div class="kicker">Mastering report &nbsp; / &nbsp; MR {version}</div>
 <h1>{title}</h1><p>{artist}</p></div>{art}</header>"""]
     if any(t["listening"]["abx"] for t in rows):
         body.append(f"""<nav aria-label="Listening test"><button id="mode" class="secondary">Blind listening</button>

@@ -25,6 +25,10 @@ from rnext.dsp.rust_backend import use_backend
 DISCOVER, DIAGNOSE, RESTORE, QA, TAG, PUBLISH = STAGES
 
 
+class FidelityError(quality.SafetyError):
+    """Final tagged audio failed the independent anti-hallucination gate."""
+
+
 class MetadataRequired(ValueError):
     """The caller requested verified metadata and coverage is incomplete."""
 
@@ -244,6 +248,46 @@ def _tag_one(item, release, total, plan, catalog, out):
     return {**tags, "qc": qc, "filename": target.name}
 
 
+def verify_apollo_tags(path, source_sha256):
+    """Read single-valued Vorbis comments independently of the worker receipt and file hash."""
+    from mutagen import MutagenError
+    from mutagen.flac import FLAC
+    from rnext.cloud.v6_worker import apollo_tags
+
+    try:
+        audio = FLAC(path)
+    except (OSError, MutagenError) as exc:
+        raise quality.SafetyError('unreadable Apollo FLAC') from exc
+    if audio.info.bits_per_sample != 24 or 'MR_SYNTHESIZED_HF' in audio:
+        raise quality.SafetyError('expected a distinct PCM24 Apollo companion')
+    for name, value in apollo_tags(source_sha256).items():
+        if audio.get(name) != [value]:
+            raise quality.SafetyError(f'missing or conflicting Apollo Vorbis tag: {name}')
+
+
+def _copy_preview(preview, package):
+    directory = package / 'previews'
+    directory.mkdir(exist_ok=True)
+    for role, path in preview['preview_artifacts'].items():
+        target = directory / Path(path).name
+        with Path(path).open('rb') as src, target.open('xb') as dst:
+            shutil.copyfileobj(src, dst)
+        if sha256_file(target) != preview['preview_sha256'][role]:
+            raise quality.SafetyError('preview changed during assembly')
+        if role == 'derivative_flac' and preview.get('preview_kind') == 'apollo_rescue':
+            verify_apollo_tags(target, preview['source_sha256'])
+
+
+def _write_report(package, summary):
+    (package / 'report.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2,
+                                                   allow_nan=False) + '\n', encoding='utf-8')
+    report.html_report(summary, package / 'report.html')
+    hashes = inventory(package)
+    (package / 'SHA256SUMS').write_text(''.join(f'{sha}  {path}\n' for path, sha in hashes.items()),
+                                         encoding='utf-8')
+    return len(hashes) + 1
+
+
 def _assemble(tracks, release, summary, out):
     """Never put keys, secrets, source paths or working files into the public tree."""
     package = out / "release"
@@ -264,27 +308,15 @@ def _assemble(tracks, release, summary, out):
             shutil.copyfile(file, target)
             if sha256_file(target) != digest:
                 raise quality.SafetyError(f"track {number}: tagged file SHA-256 changed during assembly")
-        if preview := track.get("preview"):
-            directory = package / "previews"
-            directory.mkdir(exist_ok=True)
-            for role, path in preview["preview_artifacts"].items():
-                target = directory / Path(path).name
-                with Path(path).open("rb") as src, target.open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
-                if sha256_file(target) != preview["preview_sha256"][role]:
-                    raise ValueError("HF preview changed during assembly")
+        for kind in ('preview', 'apollo'):
+            if preview := track.get(kind):
+                _copy_preview(preview, package)
         materials = track["view"].path
         shutil.copytree(materials / "public", package / "listening" / number)
         if (materials / "answer.json").exists():
             answers[number] = json.loads((materials / "answer.json").read_text())
     (out / "abx-key.json").write_text(json.dumps(answers, indent=2) + "\n")
-    (package / "report.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2,
-                                                   allow_nan=False) + "\n", encoding="utf-8")
-    report.html_report(summary, package / "report.html")
-    hashes = inventory(package)
-    (package / "SHA256SUMS").write_text("".join(f"{sha}  {path}\n" for path, sha in hashes.items()),
-                                         encoding="utf-8")
-    return {"files": len(hashes)+1, "abx_trials": len(answers)}
+    return {"files": _write_report(package, summary), "abx_trials": len(answers)}
 
 
 def _publish(state, job, request, bundle, drive_client, phone_client):
@@ -325,13 +357,50 @@ def _publish(state, job, request, bundle, drive_client, phone_client):
     return receipts
 
 
+def finalize_companions(state, job, request, tracks, *, tool_ledger, before_publish, publish):
+    """An isolated MP3 release path: no tagging, master, listening pack or private ABX answer."""
+    ledger, scope = tool_ledger
+    records = [t['agent_record'] for t in tracks]
+    summary = dict(schema='mr-album/v6', companion_only=True, job=job, job_id=scope, album=request.name,
+                   tracks=records, spend_or_reserved_micro={c: ledger.spent(scope, c) for c in ('CU', 'USD')})
+
+    def assemble(out):
+        package = out / 'release'
+        package.mkdir()
+        for track in tracks:
+            _copy_preview(track['apollo'], package)
+        return {'files': _write_report(package, summary)}
+
+    bundle = state.step(job, PUBLISH, 'bundle', summary, assemble)
+    allowed = {'release/report.json', 'release/report.html', 'release/SHA256SUMS'}
+    for row in records:
+        for role, path in row['preview_artifacts'].items():
+            name = 'release/' + path
+            if bundle.files.get(name) != row['preview_sha256'][role]:
+                raise quality.SafetyError('unverified Apollo release artifact')
+            allowed.add(name)
+    if set(bundle.files) != allowed:
+        raise quality.SafetyError('unexpected file in companion-only release')
+    before_publish()
+    receipts = _publish(state, job, request, bundle, None, None) if publish else {}
+    directory = Path(request.dest) if publish else bundle.path / 'release'
+    result = dict(job=job, job_id=scope, published=publish, companion_only=True, tracks=len(tracks),
+                  processed=0, companions=len(records), report=str(directory / 'report.html'),
+                  report_json=str(directory / 'report.json'), delivery=receipts,
+                  spend_or_reserved_micro=summary['spend_or_reserved_micro'],
+                  exposure_micro={c: ledger.exposure(scope, c) for c in ('CU', 'USD')})
+    state.finish(job, result)
+    return result
+
+
 def _track_record(track):
     decision = track["qa"].data
     proposal = track["proposal"].data
     return {"track": track["id"], "source_sha256": track["sha256"], "accepted": decision["accepted"],
             "diagnosis": track["diagnosis"].data, "proposal": proposal,
             "reason": proposal.get("reason") if not decision["accepted"] else None,
-            "critic": {k: v for k, v in decision.items() if k != "excerpt"},
+            "critic": {k: v for k, v in decision.items() if k not in ('excerpt', 'second_critic')},
+            **({'second_critic': decision['second_critic']} if 'second_critic' in decision else {}),
             **{k: v for k, v in track["tagged"].data.items() if k != "filename"},
             "listening": track["view"].data, **track.get("agent_record", {})}
 
@@ -467,6 +536,13 @@ def finalize_album(state, job, request, tracks, choices, plan, root, ranking, se
         if request.require_metadata and not data["synced"] and data["lyrics_source"] != "instrumental":
             raise MetadataRequired(f"synced lyrics missing for track {t['id']}")
         t["master"] = t["tagged"].path / data["filename"]
+        if gate := t.get('agent_record', {}).get('anti_hallucination'):
+            from rnext.dsp.anti_hallucination import verify_file_pair
+            cutoff = t['diagnosis'].data['transcode_screen']['cutoff_hz']
+            final = verify_file_pair(t['source'], t['master'], mode='stem', cutoff_hz=cutoff,
+                                     identity=gate['skipped_identity'])
+            if final['passed'] is not True:
+                raise FidelityError(f"track {t['id']}: tagged delivery failed the fidelity gate")
         t["view"] = state.step(job, TAG, "view-" + t["id"], [t["sha256"], t["tagged"].digest],
                                lambda out: report.listening_material(
                                    t["source"], t["master"], t["qa"].data["accepted"], out))
@@ -497,6 +573,10 @@ def finalize_album(state, job, request, tracks, choices, plan, root, ranking, se
                "spend_or_reserved_micro": {c: ledger.spent(scope, c) for c in ("CU", "USD")}}
     if tool_ledger:
         summary["job_id"] = scope
+        if any({'anti_hallucination', 'apollo_rescue', 'second_critic'} & r.keys() for r in records):
+            summary['schema'] = 'mr-album/v6'
+        if ledger.answers(scope, 'CU'):
+            summary['gpu'] = {'status': 'gpu'}
     if comparisons:
         summary["independent_masters"] = comparisons
     if notify:

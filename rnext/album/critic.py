@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import math
+import os
 from pathlib import Path
 import re
 import shlex
@@ -15,11 +17,16 @@ import numpy as np
 import requests
 from scipy.signal import resample_poly
 
-from rnext.album.store import BudgetExceeded, State, fingerprint, strict_json
+from rnext.album.store import MAX_USD_MICRO, BudgetExceeded, State, fingerprint, strict_json
 from rnext.dsp.album_profiler import integrated_lufs, pcm64
 from rnext.dsp.contour import true_peak_dbfs
 
 MODEL = "gpt-6.3-astra"
+SECOND_MODEL = "gemini-4-neon"
+GEMINI_ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{SECOND_MODEL}:generateContent"
+_STATE_DIR = Path.home() / '.local/state/darkfactory'
+SHIELD_PATH = _STATE_DIR / 'gemini-shield-until.txt'
+QUOTA_PATH = _STATE_DIR / 'gemini-quota.json'
 RESPONSES = "https://api.openai.com/v1/responses"
 DEFECTS = ("metallic_sheen", "cymbal_swishing", "vocal_harshness", "transient_smearing",
            "pumping", "stereo_collapse", "clicks", "distortion", "other")
@@ -57,7 +64,6 @@ SCHEMA_3WAY = {
 # Standard tier. Always reserve uncached input rates and a full 15 s per clip.
 INPUT_RATE, OUTPUT_RATE = 8, 40  # micro-USD per token
 OUTPUT_LIMIT = 1024
-MAX_USD_MICRO = 2_000_000
 MAX_SECONDS = 15
 
 
@@ -211,8 +217,8 @@ class OfflineCritic:
                 "evidence": "No native listening performed", "usd_micro": 0}
 
 
-def _body(pair: Pair):
-    parts = [{"type": "input_text", "text": PROMPT if pair.c is None else PROMPT_3WAY}]
+def _audio_parts(pair: Pair):
+    parts = []
     shape = None
     levels = []
     for audio in pair.clips:
@@ -228,10 +234,16 @@ def _body(pair: Pair):
             shape = (rate, channels, frames)
             pcm = np.frombuffer(wav.readframes(frames), dtype="<i2").reshape(frames, channels) / 32768.
             levels.append(integrated_lufs(pcm, rate))
-        parts.append({"type": "input_audio",
-                      "audio_url": "data:audio/wav;base64," + base64.b64encode(audio).decode("ascii")})
+        parts.append(base64.b64encode(audio).decode("ascii"))
     if None in levels or max(levels) - min(levels) > .1:
         raise ValueError("unmatched native listening levels")
+    return parts
+
+
+def _body(pair: Pair):
+    parts = [{"type": "input_text", "text": PROMPT if pair.c is None else PROMPT_3WAY}]
+    parts.extend({"type": "input_audio", "audio_url": "data:audio/wav;base64," + data}
+                 for data in _audio_parts(pair))
     return {"model": MODEL, "input": [{"role": "user", "content": parts}],
             "store": False, "service_tier": "default", "reasoning": {"effort": "low"},
             "text": {"format": {"type": "json_schema", "name": "listening_veto",
@@ -247,9 +259,20 @@ def _valid_judgment(item, schema):
             and isinstance(item["evidence"], str) and bool(item["evidence"].strip()))
 
 
+def matches_model(value, model=MODEL):
+    """Accept only the requested model or its dated snapshot."""
+    return isinstance(value, str) and bool(re.fullmatch(re.escape(model) + r"(-\d{4}-\d\d-\d\d)?", value))
+
+
+def _two_way(answer, model):
+    if not _valid_judgment(answer, SCHEMA) or set(answer["defects"]) - set(DEFECTS):
+        raise ValueError("invalid audio verdict")
+    accepted = answer["verdict"] == "pass" and not answer["defects"]
+    return {**answer, "accepted": accepted, "status": "native", "model": model}
+
+
 def _verdict(doc, n_clips=2):
-    if (doc.get("status") != "completed" or
-            not re.fullmatch(re.escape(MODEL) + r"(-\d{4}-\d\d-\d\d)?", doc.get("model", ""))):
+    if doc.get("status") != "completed" or not matches_model(doc.get("model")):
         raise ValueError("incomplete or unexpected model response")
     content = [p for msg in doc["output"] if msg["type"] == "message" for p in msg["content"]]
     if len(content) != 1 or content[0]["type"] != "output_text":
@@ -270,10 +293,115 @@ def _verdict(doc, n_clips=2):
                        for item in answer["candidates"])
         answer.update(reported_winner=winner, winner=winner if accepted else "A")
     else:
-        if not _valid_judgment(answer, SCHEMA) or set(answer["defects"]) - set(DEFECTS):
-            raise ValueError("invalid audio verdict")
-        accepted = answer["verdict"] == "pass" and not answer["defects"]
+        return _two_way(answer, doc["model"])
     return {**answer, "accepted": accepted, "status": "native", "model": doc["model"]}
+
+
+def _utc(text):
+    stamp = datetime.fromisoformat(text)
+    if stamp.utcoffset() != timedelta(0):
+        raise ValueError('expected UTC timestamp')
+    return stamp
+
+
+def gemini_available(*, shield_path=None, quota_path=None, now=None):
+    """Only an expired UTC shield and a fresh affirmative quota reading permit a call."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        expiry = _utc(Path(shield_path or SHIELD_PATH).read_text(encoding='utf-8').strip())
+        if expiry > now:
+            return False
+        quota = strict_json(Path(quota_path or QUOTA_PATH).read_text(encoding='utf-8'))
+        pct = quota['remaining_pct']
+        age = (now - _utc(quota['updated_utc'])).total_seconds()
+        return type(pct) in (int, float) and 15 <= pct <= 100 and 0 <= age <= 3600
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+        return False
+
+
+def second_allows(result):
+    """A skip or clean second opinion is neutral; neither is a primary verdict."""
+    if not isinstance(result, dict) or not matches_model(result.get('model'), SECOND_MODEL):
+        return False
+    if result.get('status') == 'skipped_quota_shield':
+        return 'verdict' not in result and result.get('usd_micro') == 0
+    return (result.get('status') == 'native' and result.get('accepted') is True
+            and result.get('verdict') == 'pass' and result.get('defects') == [])
+
+
+def _gemini_answer(doc):
+    model = doc['modelVersion']
+    candidates = doc['candidates']
+    if (not matches_model(model, SECOND_MODEL) or not isinstance(candidates, list)
+            or len(candidates) != 1 or candidates[0]['finishReason'] != 'STOP'):
+        raise ValueError('incomplete or unexpected second critic response')
+    parts = candidates[0]['content']['parts']
+    if not isinstance(parts, list) or len(parts) != 1 or set(parts[0]) != {'text'}:
+        raise ValueError('unexpected second critic content')
+    return _two_way(strict_json(parts[0]['text']), model)
+
+
+class GeminiCritic:
+    """Optional second opinion on the same validated A/B WAVs, using the job's USD ledger."""
+    def __init__(self, state: State, scope: str, cap: int, *, shield_path=None, quota_path=None,
+                 post=None, now=None):
+        if type(cap) is not int or not 0 <= cap <= MAX_USD_MICRO:
+            raise ValueError('audio budget must be in [0, 2] USD')
+        self.state, self.scope, self.cap = state, scope, cap
+        self.shield_path, self.quota_path = shield_path, quota_path
+        self.post, self.now = post or requests.post, now
+
+    def listen(self, track: str, pair: Pair, *, binding: dict) -> dict:
+        if pair.c is not None:
+            raise ValueError('second critic requires a two-way comparison')
+        # Check prior decisions *before* the shield: a later skip must not erase a veto.
+        clips = [hashlib.sha256(wav).hexdigest() for wav in pair.clips]
+        attempt = fingerprint([SECOND_MODEL, track, binding, clips])
+        prior = self.state.answers(self.scope, 'USD').get(attempt)
+        if prior is not None:
+            return prior
+        if not gemini_available(shield_path=self.shield_path, quota_path=self.quota_path, now=self.now):
+            return dict(model=SECOND_MODEL, status='skipped_quota_shield', usd_micro=0)
+        key = os.environ.get('GEMINI_API_KEY', '').strip()
+        failed = dict(model=SECOND_MODEL, accepted=False, status='configuration_or_audio_error', usd_micro=0)
+        if not key:
+            return failed
+        try:
+            parts = [{'text': PROMPT}, *({'inlineData': {'mimeType': 'audio/wav', 'data': data}}
+                                         for data in _audio_parts(pair))]
+        except (OSError, ValueError, wave.Error, EOFError):
+            return failed
+        body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': {
+            'maxOutputTokens': OUTPUT_LIMIT, 'responseMimeType': 'application/json', 'responseJsonSchema': SCHEMA}}
+        try:
+            cached = self.state.reserve(self.scope, 'USD', attempt, RESERVE_USD_MICRO, self.cap)
+        except BudgetExceeded:
+            return dict(failed, status='budget_exhausted')
+        if cached is not None:
+            return cached
+        charge = None
+        usage = {}
+        try:
+            response = self.post(GEMINI_ENDPOINT, headers={'x-goog-api-key': key}, json=body,
+                                 timeout=(10, 100), allow_redirects=False)
+            if response.status_code != 200:
+                raise ValueError('second critic HTTP error')
+            doc = response.json()
+            tokens = doc['usageMetadata']
+            counts = (tokens['promptTokenCount'], tokens['candidatesTokenCount'], tokens.get('thoughtsTokenCount', 0))
+            if any(type(v) is not int or v < 0 for v in counts) or tokens.get('totalTokenCount', sum(counts)) != sum(counts):
+                raise ValueError('invalid second critic usage')
+            usage = dict(input_tokens=counts[0], output_tokens=sum(counts[1:]))
+            charge = INPUT_RATE * usage['input_tokens'] + OUTPUT_RATE * usage['output_tokens']
+            if charge > RESERVE_USD_MICRO:
+                raise ValueError('second critic exceeded reservation')
+            result = _gemini_answer(doc)
+        except (requests.RequestException, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            result = dict(failed, status='request_or_response_error')
+        result.update(usd_micro=charge, reservation_usd_micro=RESERVE_USD_MICRO,
+                      request_sha256=attempt, usage=usage)
+        self.state.settle(self.scope, 'USD', attempt, charge, result)
+        return result
 
 
 def _provider_blocked(result):

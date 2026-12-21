@@ -3,26 +3,39 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import math
+import os
 from pathlib import Path
+import secrets
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import time
 
 import numpy as np
 
-from rnext.album import critic, delivery, quality, sources
+from rnext.album import critic, quality
 from rnext.album.pcm import decode, write_flac24
-from rnext.album.store import exclusive, fingerprint
-from rnext.cloud.metrics import sha256_file
-from rnext.dsp import mastering
+from rnext.album.store import BudgetExceeded, canonical, exclusive, fingerprint, sha256_file, strict_json
+from rnext.dsp import mastering, stem_dsp, stems
 from rnext.dsp.multiband_expand import ANCHOR_DB
 from rnext.dsp.rust_backend import use_backend
-from rnext.tools import diagnosis, render, schema
-from rnext.tools.commit import commit_album
-from rnext.tools.manifest import Job, ToolError, ToolState, Track, safe_path, work_root
+from rnext.tools import commit, diagnosis, schema
+from rnext.tools.manifest import (Job, ToolError, ToolState, Track, apollo_fields, apollo_sidecar,
+                                  safe_path, work_root)
+
+GPU_TOOLS = frozenset(('colab_tool', 'stem_separate', 'apollo_rescue'))
 
 
-def _tracks(roots: list[Path]) -> list[dict]:
+def __getattr__(name):
+    # Preserve the delivery client injection point without loading Drive on discovery.
+    if name == 'delivery':
+        from rnext.album import delivery
+        return delivery
+    raise AttributeError(name)
+
+
+def _tracks(roots: list[Path], *, lossy=False) -> list[dict]:
+    from rnext.album import sources
     found = []
     for root in roots:
         if not root.is_dir():
@@ -31,6 +44,14 @@ def _tracks(roots: list[Path]) -> list[dict]:
             groups = sources.editions(root)
         except ValueError as exc:
             raise ToolError('PATH_FORBIDDEN', 'unsafe album entry') from exc
+        if lossy:
+            if groups:
+                raise ToolError('UNSUPPORTED_AUDIO', 'companion-only jobs accept only MP3 sources')
+            base = root / 'orig' if (root / 'orig').is_dir() else root
+            paths = [p for p in sorted(base.rglob('*'), key=sources.natural)
+                     if p.suffix.lower() == '.mp3' and p.is_file()
+                     and not any(s.startswith('.') or s == 'masters' for s in p.relative_to(base).parts)]
+            groups = [(base, paths)]
         for _, paths in groups:
             for path in paths:
                 if not safe_path(path).is_relative_to(root):
@@ -39,13 +60,15 @@ def _tracks(roots: list[Path]) -> list[dict]:
                     info = sources._probe(path)
                 except (subprocess.SubprocessError, KeyError, IndexError, ValueError) as exc:
                     raise ToolError('UNSUPPORTED_AUDIO', 'could not probe source audio') from exc
+                codec = info['codec']
+                lossless = (info['bps'] <= 24 and not codec.startswith('pcm_f') and
+                            (codec.startswith('pcm_') or codec in ('flac', 'ape', 'alac', 'wavpack')))
                 if (info['ch'] not in (1, 2) or info['sr'] < 4000 or not math.isfinite(info['dur'])
-                        or info['dur'] <= 0 or info['bps'] > 24 or info['codec'].startswith('pcm_f')
-                        or not (info['codec'].startswith('pcm_') or info['codec'] in ('flac', 'ape', 'alac', 'wavpack'))):
-                    raise ToolError('UNSUPPORTED_AUDIO', 'expected native mono/stereo lossless audio up to 24 bits')
+                        or info['dur'] <= 0 or not (codec == 'mp3' if lossy else lossless)):
+                    raise ToolError('UNSUPPORTED_AUDIO', 'expected native mono/stereo audio in the authorized format')
                 track = Track(f'{len(found) + 1:03d}', str(path), sha256_file(path), info['codec'],
                               info['sr'], info['ch'], info['bps'] or 24, info['dur'])
-                found.append(asdict(track))
+                found.append({k: v for k, v in asdict(track).items() if v is not None})
     if not found:
         raise ToolError('NO_TRACKS', 'no audio in input roots')
     return found
@@ -54,8 +77,11 @@ def _tracks(roots: list[Path]) -> list[dict]:
 def init_job(work_dir: Path, *, album_name: str, input_roots: list[str], dest_local: str,
              offline: bool, drive: bool, phone_serial: str | None, usd_cap_micro: int,
              allow_clean_trim: bool, require_metadata: bool, enable_colab: bool,
-             cu_cap_micro: int, backend: str) -> dict:
-    """Seal the source inventory, authorized destinations, backend and spend limits."""
+             cu_cap_micro: int, backend: str, allow_lossy_input=False, second_critic=None) -> dict:
+    """Seal the source inventory, destinations and spend limits. MP3 staging is companion-only."""
+    from rnext.album import delivery
+    if allow_lossy_input and (offline or not enable_colab):
+        raise ToolError('INVALID_ARGUMENT', 'MP3 staging requires an online Colab opt-in')
     roots = [safe_path(root) for root in input_roots]
     dest, work = safe_path(dest_local), work_root(work_dir)
     # Validate before even creating the WAL, not after writing inside an input root.
@@ -70,7 +96,7 @@ def init_job(work_dir: Path, *, album_name: str, input_roots: list[str], dest_lo
     with ToolState(work) as state:
         if dest.exists():  # A reserved state filename may just have been created.
             raise ToolError('PATH_FORBIDDEN', 'destination conflicts with private state')
-        tracks = _tracks(roots)
+        tracks = _tracks(roots, lossy=allow_lossy_input)
         if drive:
             remote = delivery.Drive()
             remote.account()
@@ -82,7 +108,8 @@ def init_job(work_dir: Path, *, album_name: str, input_roots: list[str], dest_lo
         return state.seal(album_name=album_name, input_roots=list(map(str, roots)), dest_local=str(dest),
                           offline=offline, drive=drive, phone_serial=phone_serial, usd_cap_micro=usd_cap_micro,
                           allow_clean_trim=allow_clean_trim, require_metadata=require_metadata,
-                          enable_colab=enable_colab, cu_cap_micro=cu_cap_micro, backend=backend, tracks=tracks)
+                          enable_colab=enable_colab, cu_cap_micro=cu_cap_micro, backend=backend, tracks=tracks,
+                          allow_lossy_input=allow_lossy_input, second_critic=second_critic)
 
 
 def analyze_track(state: ToolState, job: Job, *, track_id: str) -> dict:
@@ -99,6 +126,7 @@ def analyze_album(state: ToolState, job: Job) -> dict:
 
 def extract_excerpt(state: ToolState, job: Job, *, track_id: str, start_sample: int, end_sample: int) -> dict:
     """Extract 5–30 seconds as a native-rate WAV using half-open sample bounds."""
+    from rnext.tools import render
     result = render.excerpt(job, job.track(track_id), start_sample, end_sample)
     state.save_artifact(job, 'excerpt', result)
     return result
@@ -114,6 +142,7 @@ def _prepare_joins(job, track, row):
     """Finish the full render *before* registering its hash or allowing a listen."""
     if len(job.tracks) == 1 or row['no_op'] or row.get('is_generative_preview'):
         return
+    from rnext.tools import render
     start = time.monotonic()
     target = job.verify(row['path'], row['sha256'], scratch=True)
     x, sr = decode(job.verify(track.path, track.sha256))
@@ -133,7 +162,7 @@ def _prepare_joins(job, track, row):
     if extra_gain < 0.:
         y *= 10**(extra_gain / 20)
     with TemporaryDirectory(dir=target.parent) as tmp:
-        stage = Path(tmp) / target.name
+        stage = job.guard(Path(tmp) / target.name, output=True)
         write_flac24(stage, y, sr)
         no_op, metrics = render._measure(stage, x, sr)
         if (any(s['tool'] == 'transient_expand' for s in row['steps'])
@@ -148,6 +177,9 @@ def _prepare_joins(job, track, row):
 def render_candidate(state: ToolState, job: Job, *, track_id: str, scope: str,
                      steps: list[dict], excerpt_id: str | None = None) -> dict:
     """Render 1–3 ordered steps or one isolated hf_preview. Supply excerpt_id only for excerpt scope."""
+    from rnext.tools import render
+    if job.allow_lossy_input:
+        raise ToolError('INVALID_ARGUMENT', 'MP3 staging is only a reference for Apollo')
     if (scope == 'excerpt') != (excerpt_id is not None):
         raise ToolError('INVALID_ARGUMENT', 'excerpt_id required only for excerpt scope')
     track = job.track(track_id)
@@ -186,11 +218,22 @@ def _listen(state: ToolState, job: Job, track: Track, source: dict, rows: list[d
                 job.verify(row['path'], row['sha256'], scratch=True)
             native = critic.NativeCritic(state, job.job_id, job.usd_cap_micro)
             result = native.listen(track.track_id, pair, binding=binding)
+            if (job.second_critic and pair.c is None and binding['scope'] == 'full'
+                    and result.get('status') == 'native'):
+                second = critic.GeminiCritic(state, job.job_id, job.usd_cap_micro)
+                result['second_critic'] = second.listen(track.track_id, pair, binding=binding)
+                result['accepted'] = (result.get('accepted') is True and result.get('verdict') == 'pass'
+                                      and critic.second_allows(result['second_critic']))
         result['excerpt'] = pair.info
     result.setdefault('model', 'offline_mock' if job.offline else critic.MODEL)
     result.setdefault('request_sha256', fingerprint([binding, window, result.get('excerpt')]))
     result.update(excerpt_window=window, is_evidence=result['status'] == 'native')
     state.save_verdict(job, rows, window, result)
+    if job.second_critic and not job.offline:
+        if result['status'] not in ('native', 'unmatchable'):
+            raise ToolError('AUDIO_QA_STOPPED', 'primary critic unavailable or budget exhausted')
+        if 'second_critic' in result and result['second_critic'].get('status') not in ('native', 'skipped_quota_shield'):
+            raise ToolError('AUDIO_QA_STOPPED', 'second critic unavailable or budget exhausted')
     return result
 
 
@@ -217,24 +260,219 @@ def compare_candidates(state: ToolState, job: Job, *, track_id: str, candidates:
     return {'source_sha256': source['sha256'], 'scope': scope, 'comparisons': metrics, **result}
 
 
+def _require_gpu(job):
+    if not job.colab.enabled:
+        raise ToolError('PLUGIN_DISABLED', 'Colab requires online opt-in and a 4–10 CU cap')
+
+
+def _gpu_track(job, track_id):
+    _require_gpu(job)
+    from rnext.cloud.v6_worker import MAX_TRACK_SECONDS
+    track = job.track(track_id)
+    if track.duration_s > MAX_TRACK_SECONDS:
+        raise ToolError('TRACK_TOO_LONG', 'v6 GPU tracks cannot exceed 20 minutes')
+    return track
+
+
 def colab_tool(state: ToolState, job: Job) -> dict:
     """Probe the authorized optional plugin only; never allocate a GPU session."""
-    if not job.colab.enabled:
-        raise ToolError('PLUGIN_DISABLED', 'Colab requires explicit opt-in and a 4–10 CU cap')
+    _require_gpu(job)
     from rnext.plugins import colab
-    return {'status': 'offline_mock' if job.offline else colab.probe(), 'cu_micro': 0}
+    return {'status': colab.probe(), 'cu_micro': 0}
 
 
-schema.SCHEMAS['commit_album'] = schema._object({
-    **schema._JOB, 'publish': {'type': 'boolean', 'default': True},
-    'plan': {'type': 'array', 'minItems': 1, 'items': schema._object({
-        'track_id': schema._STRING,
-        'recipe_candidate_id': {**schema._STRING, 'description': 'Full reviewed candidate ID or literal identity'},
-        'preview_candidate_id': schema._STRING}, 'track_id', 'recipe_candidate_id')},
-}, 'job_id', 'plan')
+def _dispatch(state, job, track, task, output, options):
+    """Use the T4 ledger and its fixed download allowlist; never follow worker-supplied paths."""
+    from rnext.cloud import model_manifest, v6_worker
+    from rnext.plugins.colab import MIN_ALLOC_RESERVE
 
-_HANDLERS = {fn.__name__: fn for fn in (init_job, analyze_track, analyze_album, extract_excerpt,
-                                        render_candidate, compare_candidates, colab_tool, commit_album)}
+    source = job.verify(track.path, track.sha256, scratch=job.allow_lossy_input)
+    names = v6_worker.artifact_names(task, source)
+    for name in (*names, 'worker_report.json', 'manifest.json'):
+        job.guard(output / name, output=True)
+    key = fingerprint([task, track.track_id, track.sha256, options])
+    try:
+        receipt = job.colab.run_v6_task(state, job.job_id, key, source, output, task=task,
+                                        max_alloc_cu_micro=MIN_ALLOC_RESERVE, extra_options=options)
+    except BudgetExceeded as exc:
+        raise ToolError('CU_BUDGET_EXCEEDED', 'GPU budget exhausted or unresolved') from exc
+    except (model_manifest.LicenseUnapproved, model_manifest.UnsafeCheckpointFormat,
+            model_manifest.ModelHashMismatch) as exc:
+        raise ToolError(str(exc), 'model preflight failed') from exc
+    except ToolError:
+        raise
+    except ValueError as exc:
+        if str(exc) in ('TRACK_TOO_LONG', 'HASH_MISMATCH', 'PATH_FORBIDDEN', 'ANTI_HALLUCINATION_FAILED'):
+            code = 'HALLUCINATION_GATE_FAILED' if str(exc) == 'ANTI_HALLUCINATION_FAILED' else str(exc)
+            raise ToolError(code, 'v6 track or artifact rejected') from exc
+        raise
+    if (receipt.get('status') != 'gpu' or receipt.get('session_stopped') is not True or receipt.get('task') != task
+            or set(receipt['files']) != set(names) or receipt['colab_metadata']['source_sha256'] != track.sha256):
+        raise ToolError('HASH_MISMATCH', 'unverified GPU receipt')
+    files = [job.verify(str(output / n), receipt['files'][n], scratch=True) for n in names]
+    try:
+        index = strict_json(files[-1].read_text(encoding='utf-8'))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ToolError('HASH_MISMATCH', 'invalid GPU artifact manifest') from exc
+    if (not isinstance(index, dict) or index.get('source_sha256') != track.sha256
+            or any(receipt['colab_metadata'].get(k) != v for k, v in index.items())):
+        raise ToolError('HASH_MISMATCH', 'GPU source or manifest binding changed')
+    job.track(track.track_id)
+    return receipt, files, index
+
+
+def _public(name, record):
+    return {key: record[key] for key in schema.OUTPUT_SCHEMAS[name]['properties']}
+
+
+def stem_separate(state: ToolState, job: Job, *, track_id: str, mode='roformer_htdemucs',
+                  allow_inspect_stems=False) -> dict:
+    """Separate four pinned PCM24 stems. Inspection never makes a preserved track editable."""
+    track = _gpu_track(job, track_id)
+    if job.allow_lossy_input:
+        raise ToolError('INVALID_ARGUMENT', 'MP3 staging is only a reference for Apollo')
+    if not allow_inspect_stems and analyze_track(state, job, track_id=track_id).get('v5_preserve') is not False:
+        raise ToolError('UNSUPPORTED_EDIT', 'preserved tracks require read-only inspection opt-in')
+    from rnext.cloud.v6_worker import MODES
+    models = list(MODES[mode])
+    key = fingerprint([job.job_id, track_id, track.sha256, mode, models])[:32]
+    with exclusive(job.output('commit.lock')):
+        try:
+            return _public('stem_separate', state.artifact(job, 'stems', key, track_id))
+        except ToolError as exc:
+            if exc.code != 'UNKNOWN_ARTIFACT':
+                raise
+        directory = state.stem_directory(job, track, mode)
+        receipt, files, index = _dispatch(state, job, track, 'v6_stem_separate', directory, {'mode': mode})
+        names = {stem: stem + '.flac' for stem in stems.STEM_ORDER}
+        hashes = {stem: receipt['files'][name] for stem, name in names.items()}
+        if (index.get('mode') != mode or index.get('model_manifest_ids') != models
+                or index.get('stem_files') != names or index.get('stem_sha256s') != hashes
+                or not math.isfinite(index['residual_rms_db'])):
+            raise ToolError('HASH_MISMATCH', 'stem manifest does not match the requested separation')
+        row = dict(stems_artifact_id=key, track_id=track_id, source_sha256=track.sha256, mode=mode,
+                   model_manifest_ids=models, path=str(files[-1]), sha256=receipt['files'][files[-1].name],
+                   stem_files={p.stem: str(p) for p in files[:-1]}, stem_sha256s=hashes,
+                   residual_rms_db=index['residual_rms_db'], cu_micro=receipt['cu_micro'])
+        state.save_artifact(job, 'stems', row)
+        return _public('stem_separate', row)
+
+
+def _stem_pcm(job, track, artifact, source, shape):
+    result = {}
+    for name in stems.STEM_ORDER:
+        file = job.verify(artifact['stem_files'][name], artifact['stem_sha256s'][name], scratch=True)
+        pcm, rate = decode(file)
+        if rate != track.sr or pcm.shape != shape:
+            raise ToolError('PCM_MISMATCH', 'misaligned stem audio')
+        result[name] = pcm[source.get('start_sample'):source.get('end_sample')].astype(np.float64)
+    return result
+
+
+def render_stem_candidate(state: ToolState, job: Job, *, track_id: str, stems_artifact_id: str,
+                          scope: str, stem_recipes: dict, excerpt_id=None) -> dict:
+    """Render a CPU delta mix from four verified stem files, then gate the reopened delivery."""
+    if job.allow_lossy_input or (scope == 'excerpt') != (excerpt_id is not None):
+        raise ToolError('INVALID_ARGUMENT', 'expected a lossless source and matching excerpt scope')
+    start = time.monotonic()
+    track = job.track(track_id)
+    artifact = state.artifact(job, 'stems', stems_artifact_id, track_id)
+    source = _source(state, job, track, excerpt_id)
+    parent, sr = decode(track.path)
+    profile = diagnosis.diagnose(parent, sr, track.bits)
+    params = dict(stems_artifact_id=stems_artifact_id, mode=artifact['mode'], stem_recipes=stem_recipes)
+    commit.check_stem_recipe(params, profile)
+    x = parent[source.get('start_sample'):source.get('end_sample')]
+    if excerpt_id is not None:
+        clip, rate = decode(source['path'])
+        if rate != sr or not np.array_equal(clip, x):
+            raise ToolError('PCM_MISMATCH', 'excerpt does not match its parent')
+    originals = _stem_pcm(job, track, artifact, source, parent.shape)
+    try:
+        raw, skipped, _ = stem_dsp.apply_album_stem_recipes(x, originals, sr, track.bits, stem_recipes,
+                                                           parent_profile=profile, backend=job.backend)
+        delivered, gain = stems.finalize_delivery(x, raw, sr, skipped)
+    except ValueError as exc:
+        code = 'UNSUPPORTED_EDIT' if str(exc).startswith('UNSUPPORTED_EDIT') else 'INVALID_ARGUMENT'
+        raise ToolError(code, 'stem DSP rejected the requested edit') from exc
+    del raw, originals
+    candidate_id = secrets.token_hex(16)
+    suffix = Path(source['path']).suffix if skipped else '.flac'
+    target = job.output('candidates', candidate_id + suffix)
+    target.parent.mkdir(exist_ok=True, mode=0o700)
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        stage = job.guard(Path(tmp) / target.name, output=True)
+        if skipped:
+            shutil.copyfile(source['path'], stage)
+        else:
+            write_flac24(stage, delivered, sr)
+        del delivered
+        row = dict(candidate_id=candidate_id, track_id=track_id, scope=scope, excerpt_id=excerpt_id,
+                   source_sha256=source['sha256'], steps=[{'tool': 'stem_mix', 'params': params}],
+                   path=str(stage), sha256=sha256_file(stage), no_op=skipped, output_gain_db=gain,
+                   wall_s=time.monotonic() - start)
+        if scope == 'full':
+            _prepare_joins(job, track, row)
+        y, rate = decode(job.verify(str(stage), row['sha256'], scratch=True))
+        if sr != rate:
+            raise ToolError('PCM_MISMATCH', 'stem delivery sample rate changed')
+        gate = commit.check_gate(x, y, sr, 'stem', row['sha256'], profile, identity=skipped)
+        row.update(candidate_sha256=row['sha256'], anti_hallucination=gate, metrics=diagnosis.metrics(x, y, sr),
+                   no_op=bool(np.array_equal(x, y)), path=str(target), wall_s=time.monotonic() - start)
+        job.verify(source['path'], source['sha256'], scratch=excerpt_id is not None)
+        os.link(stage, target)
+    state.save_artifact(job, 'candidate', row)
+    return row
+
+
+def apollo_rescue(state: ToolState, job: Job, *, track_id: str, allow_lossy_override=False) -> dict:
+    """Create a tagged synthesized codec-rescue companion, never a master or an HF-band preview."""
+    track = _gpu_track(job, track_id)
+    x, sr = decode(track.path)
+    profile = diagnosis.diagnose(x, sr, track.bits)
+    screen = profile['transcode_screen']
+    if not (track.original_mp3_sha256 or screen['flagged'] or allow_lossy_override):
+        raise ToolError('UNSUPPORTED_EDIT', 'no lossy evidence; explicit Apollo override required')
+    key = secrets.token_hex(16)
+    paths = job.apollo_paths(track, key)
+    target, sidecar = paths['derivative_flac'], paths['sidecar_json']
+    output = job.output('gpu', track_id, 'apollo')
+    fields = apollo_fields(track)
+    with exclusive(job.output('commit.lock')):
+        receipt, (audio, _), index = _dispatch(state, job, track, 'v6_apollo_rescue', output,
+                                              {'cutoff_hz': screen['cutoff_hz']})
+        digest = receipt['files'][audio.name]
+        if (canonical({k: index.get(k) for k in fields}) != canonical(fields)
+                or index.get('candidate_sha256') != digest or index.get('model_manifest_ids') != ['apollo']):
+            raise ToolError('HASH_MISMATCH', 'unverified Apollo sidecar')
+        if index.get('anti_hallucination', {}).get('passed') is not True:
+            raise ToolError('HALLUCINATION_GATE_FAILED', 'worker rejected the Apollo delivery')
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        with TemporaryDirectory(dir=target.parent) as tmp:
+            stage = job.guard(Path(tmp) / target.name, output=True)
+            shutil.copyfile(audio, stage)
+            job.verify(str(stage), digest, scratch=True)
+            commit.check_apollo_tags(stage, track.sha256)
+            y, rate = decode(stage)
+            if rate != sr:
+                raise ToolError('PCM_MISMATCH', 'Apollo sample rate changed')
+            gate = commit.check_gate(x, y, sr, 'apollo', digest, profile)
+            row = dict(fields, candidate_id=key, track_id=track_id, scope='full', excerpt_id=None,
+                       steps=[{'tool': 'apollo_rescue', 'params': {}}], path=str(target), sha256=digest,
+                       candidate_sha256=digest, preview_artifacts={k: str(p) for k, p in paths.items()},
+                       anti_hallucination=gate, cu_micro=receipt['cu_micro'], metrics=diagnosis.metrics(x, y, sr))
+            staged_json = job.guard(Path(tmp) / sidecar.name, output=True)
+            staged_json.write_text(canonical(apollo_sidecar(track, row)) + '\n', encoding='utf-8')
+            row['preview_sha256'] = dict(derivative_flac=digest, sidecar_json=sha256_file(staged_json))
+            os.link(stage, target)
+            os.link(staged_json, sidecar)
+        state.save_artifact(job, 'candidate', row)
+        return _public('apollo_rescue', row)
+
+
+_HANDLERS = {fn.__name__: fn for fn in (init_job, analyze_track, analyze_album, extract_excerpt, render_candidate,
+                                        compare_candidates, colab_tool, stem_separate, render_stem_candidate,
+                                        apollo_rescue, commit.commit_album)}
 
 
 def list_tools(work_dir: Path, job_id: str | None = None) -> list[dict]:
@@ -243,8 +481,9 @@ def list_tools(work_dir: Path, job_id: str | None = None) -> list[dict]:
     if job_id is not None:
         with ToolState(work_dir) as state:
             enabled = state.load(job_id).colab.enabled
-    return [{'name': name, 'description': fn.__doc__, 'inputSchema': schema.SCHEMAS[name]}
-            for name, fn in _HANDLERS.items() if name != 'colab_tool' or enabled]
+    return [{'name': name, 'description': fn.__doc__, 'inputSchema': schema.SCHEMAS[name],
+             **({'outputSchema': schema.OUTPUT_SCHEMAS[name]} if name in schema.OUTPUT_SCHEMAS else {})}
+            for name, fn in _HANDLERS.items() if name not in GPU_TOOLS or enabled]
 
 
 def call_tool(name: str, arguments: dict, work_dir: Path) -> dict:
@@ -255,6 +494,8 @@ def call_tool(name: str, arguments: dict, work_dir: Path) -> dict:
             return init_job(work_dir, **args)
     with ToolState(work_dir) as state:
         job = state.load(args.pop('job_id'))
+        if name in GPU_TOOLS:
+            _require_gpu(job)
         with use_backend(job.backend):
             return _HANDLERS[name](state, job, **args)
 

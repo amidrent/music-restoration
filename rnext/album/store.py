@@ -14,10 +14,16 @@ import shutil
 import sqlite3
 from typing import Callable, Iterator
 
-from rnext.cloud.metrics import sha256_file
+MAX_USD_MICRO = 2_000_000
 
 STAGES = ("discover_and_rank_editions", "forensic_diagnose_per_track", "tune_and_restore",
           "dsp_and_native_audio_qa_gate", "tag_hires_cover_synced_lyrics", "atomic_deliver")
+
+
+def sha256_file(path: Path) -> str:
+    """Keep opening a sealed job independent of the optional cloud package."""
+    from rnext.cloud.metrics import sha256_file as digest
+    return digest(path)
 
 
 def canonical(obj) -> str:
@@ -232,6 +238,11 @@ class State:
             if digest != stored:
                 raise ValueError(f"{name} changed since this job started")
 
+    def matches_pin(self, job: str, name: str, identity, *, required=True) -> bool:
+        """Check without creating bindings on read. Legacy trials need no pin, but cannot change one."""
+        row = self.db.execute("SELECT digest FROM bindings WHERE job=? AND name=?", (job, name)).fetchone()
+        return not required if row is None else row == (fingerprint(identity),)
+
     def step(self, job: str, stage: str, unit: str, inputs, work: Callable[[Path], dict],
              *, valid: Callable[[Artifact], bool] | None = None, resume_transfer=False) -> Artifact:
         """Commit one pure task, or an externally idempotent operation, per dependency set."""
@@ -336,6 +347,8 @@ class State:
         """Return a prior answer if known. None alone authorizes one new outbound request."""
         if type(cap) is not int or type(maximum) is not int or cap < 0 or maximum <= 0:
             raise ValueError("invalid integer spend limit")
+        if currency == "USD" and cap > MAX_USD_MICRO:
+            raise BudgetExceeded("USD cap exceeds the shared audio budget")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             key = (scope, currency, request)

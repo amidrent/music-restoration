@@ -44,7 +44,7 @@ class Server:
             self.job_id = None
             version = params.get('protocolVersion')
             data = {'protocolVersion': version if version in _VERSIONS else _VERSIONS[-1],
-                    'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mr', 'version': '5'}}
+                    'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mr', 'version': '6'}}
         elif method == 'tools/list':
             job_id = params.get('job_id', self.job_id)
             if job_id is not None and not isinstance(job_id, str):
@@ -56,12 +56,15 @@ class Server:
                 tools = handlers.list_tools(self.work_dir, job_id)
             except ToolError as exc:
                 return _error(request_id, -32602, exc.code)
-            # Keep the original discovery page for analysis-only clients. Publishing
-            # is a separate MCP page; it never depends on optional plugin discovery.
+            # Keep the v5 analysis page stable when no separation is available.
+            # CPU rendering is not itself a GPU operation; it remains discoverable.
+            publication = {'commit_album'}
+            if not any(t['name'] == 'stem_separate' for t in tools):
+                publication.add('render_stem_candidate')
             if cursor is None:
-                data = {'tools': [t for t in tools if t['name'] != 'commit_album'], 'nextCursor': 'publication'}
+                data = {'tools': [t for t in tools if t['name'] not in publication], 'nextCursor': 'publication'}
             else:
-                data = {'tools': [t for t in tools if t['name'] == 'commit_album']}
+                data = {'tools': [t for t in tools if t['name'] in publication]}
         elif method == 'tools/call':
             name, arguments = params.get('name'), params.get('arguments', {})
             if not isinstance(name, str) or name not in schema.SCHEMAS or not isinstance(arguments, dict):
