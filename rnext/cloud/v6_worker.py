@@ -19,7 +19,8 @@ from rnext import features
 from rnext.cloud import model_manifest as pins
 from rnext.cloud.metrics import sha256_file
 from rnext.dsp.anti_hallucination import anti_hallucination
-from rnext.dsp.stems import STEM_ORDER as STEMS, from_stereo, resample_audio, roundtrip_align, to_stereo
+from rnext.dsp.stems import (STEM_ORDER as STEMS, finalize_delivery, from_stereo, resample_audio,
+                             roundtrip_align, to_stereo)
 
 MAX_TRACK_SECONDS = 1200
 MODEL_SR = 44100
@@ -300,8 +301,14 @@ def _apollo(x, sr, output, names, paths, backend, metadata, cutoff):
 
     estimates, shape = _stage('apollo', x, sr, paths, backend)
     target, sidecar = (output / name for name in names)
-    write_flac24(target, _native(estimates['apollo'], shape, sr, x.shape), sr)
+    raw_apollo = _native(estimates['apollo'], shape, sr, x.shape)
     del estimates
+    # Hot brickwalled MP3s (and Apollo transient reconstruction) commonly exceed
+    # 0 dBFS. Apply one uniform headroom trim to -1.06 dBTP before PCM24 FLAC.
+    trimmed, output_gain_db = finalize_delivery(x, raw_apollo, sr, False)
+    del raw_apollo
+    write_flac24(target, trimmed, sr)
+    del trimmed
     required = apollo_tags(metadata['source_sha256'])
     tags = FLAC(target)
     for key, value in required.items():
@@ -316,6 +323,7 @@ def _apollo(x, sr, output, names, paths, backend, metadata, cutoff):
     digest = sha256_file(target)
     metadata.update(preview_kind='apollo_rescue', is_generative_preview=True, not_original_restoration=True,
                     synthesized_codec_rescue=True, resampled_for_apollo=sr != MODEL_SR,
+                    output_gain_db=float(output_gain_db),
                     model_sha256=required['MR_MODEL_SHA256'], model_license=required['MR_MODEL_LICENSE'],
                     attribution=pins.APOLLO_ATTRIBUTION,
                     anti_hallucination=gate, candidate_sha256=digest,
@@ -371,6 +379,7 @@ def run_task(task, source, output, *, model_dir, options=None, backend=None, fet
             'invalid chunk estimate', 'unexpected model channels or frame count',
             'invalid model estimate', 'misaligned delivered stem', 'sample rate mismatch',
             'invalid native audio format', 'unsupported model role',
+            'invalid PCM24 delivery levels',
         ):
             code = str(exc)
         _write_json(output / 'worker_report.json', dict(status='failed', task=task, error=code))
