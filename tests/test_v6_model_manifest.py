@@ -1,13 +1,15 @@
 """Offline v6 pin, policy and pre-deserialization proofs (no torch or GPU needed)."""
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 import hashlib
+import io
 import os
 from pathlib import Path
 import pickle
 import re
+import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -77,6 +79,23 @@ def test_only_apollo_has_verified_weight_permission():
             manifest.check_license_policy(entry)
 
 
+def test_demucs_static_evidence_is_immutable_and_bound_to_each_pin():
+    evidence = manifest.DEMUCS_COMPATIBILITY_EVIDENCE
+    assert set(evidence) == {role for role, model in manifest.RUNTIME_MODELS.items()
+                             if model.filename.endswith(".th")}
+    for role, observation in evidence.items():
+        model = manifest.RUNTIME_MODELS[role]
+        assert observation.sha256 == model.sha256
+        assert observation.unsafe_global == model.unsafe_global == "demucs.htdemucs.HTDemucs"
+        assert observation.verified_date == "2026-12-21"
+        assert "pickletools.genops" in observation.method
+        assert (observation.member, observation.opcode_offset) == ("archive/data.pkl", 18)
+    with pytest.raises(TypeError):
+        evidence["htdemucs"] = None
+    with pytest.raises(FrozenInstanceError):
+        evidence["htdemucs"].unsafe_global = None
+
+
 def _local(tmp_path, template, data):
     path = tmp_path / template.filename
     path.write_bytes(data)
@@ -108,21 +127,82 @@ def test_verify_artifact_checks_the_whole_regular_file(tmp_path, defect):
         manifest.verify_artifact(path, entry)
 
 
-def test_rejected_directory_does_not_leak_an_open_descriptor(tmp_path, monkeypatch):
+@pytest.mark.parametrize("relative", [True, False])
+@pytest.mark.parametrize("defect", ["directory", "parent_swap", "parent_renamed", "missing_leaf", "digest"])
+def test_descriptor_walk_pins_parent_and_closes_all_fds(tmp_path, monkeypatch, relative, defect):
+    parent = tmp_path / "artifacts"
+    parent.mkdir()
+    path, entry = _local(parent, manifest.RUNTIME_MODELS["apollo"], b"valid")
+    if defect == "directory":
+        path = parent
+    elif defect == "missing_leaf":
+        path.unlink()
+    elif defect == "digest":
+        path.write_bytes(b"wrong")
+    if relative:
+        monkeypatch.chdir(tmp_path)
+        path = path.relative_to(tmp_path)
     opened = []
     original = os.open
 
-    def record_open(*args, **kwargs):
-        fd = original(*args, **kwargs)
+    def record_open(component, flags, **kwargs):
+        if defect == "parent_swap" and component == parent.name:
+            # A link to the exact same bytes must fail even when inserted at open time.
+            saved = parent.rename(tmp_path / "saved")
+            parent.symlink_to(saved, target_is_directory=True)
+        fd = original(component, flags, **kwargs)
         opened.append(fd)
+        if defect == "parent_renamed" and component == parent.name:
+            # After the directory is open, the leaf must be addressed by dir_fd.
+            parent.rename(tmp_path / "saved")
         return fd
 
     monkeypatch.setattr(os, "open", record_open)
-    with pytest.raises(manifest.ModelHashMismatch):
-        manifest.verify_artifact(tmp_path, manifest.RUNTIME_MODELS["apollo"])
+    if defect == "parent_renamed":
+        manifest.verify_artifact(path, entry)
+        assert not parent.exists()
+    else:
+        with pytest.raises(manifest.ModelHashMismatch, match="^MODEL_HASH_MISMATCH$"):
+            manifest.verify_artifact(path, entry)
+    assert opened
+    if defect == "parent_swap":
+        assert parent.is_symlink()
     for fd in opened:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+def test_relative_path_is_anchored_at_cwd_and_rejects_lexical_traversal(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "weights"
+    folder.mkdir()
+    path, entry = _local(folder, manifest.RUNTIME_MODELS["apollo"], b"valid")
+    manifest.verify_artifact(path.relative_to(tmp_path), entry)
+    for bad in ("", ".", "/", "bad\x00name", f"weights/{path.name}\x00suffix",
+                f"weights/../weights/{path.name}", folder / ".." / "weights" / path.name):
+        with pytest.raises(manifest.ModelHashMismatch, match="^MODEL_HASH_MISMATCH$"):
+            manifest.verify_artifact(bad, entry)
+
+
+def test_fifo_without_a_writer_is_rejected_without_blocking(tmp_path):
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    # Bound the regression itself if a future opener drops O_NONBLOCK.
+    code = """
+from dataclasses import replace
+import hashlib
+import sys
+from rnext.cloud import model_manifest as m
+empty = replace(m.RUNTIME_MODELS['apollo'], size_bytes=0, sha256=hashlib.sha256(b'').hexdigest())
+try:
+    m.verify_artifact(sys.argv[1], empty)
+except m.ModelHashMismatch as exc:
+    assert str(exc) == 'MODEL_HASH_MISMATCH'
+else:
+    raise AssertionError('accepted a FIFO')
+"""
+    subprocess.run([sys.executable, "-c", code, str(fifo)], check=True, timeout=10,
+                   cwd=Path(__file__).resolve().parents[1])
 
 
 @pytest.mark.parametrize("change", [
@@ -173,20 +253,41 @@ def test_no_parser_or_loader_runs_before_both_gates(tmp_path, monkeypatch, kind,
     spy.assert_not_called()
 
 
-def test_only_safe_yaml_parser_is_used(tmp_path, monkeypatch):
-    path, entry = _local(tmp_path, manifest.RUNTIME_CONFIGS["apollo"], b"model: {}\n")
-    safe_load = Mock(side_effect=lambda stream: stream.read())
-    monkeypatch.setitem(sys.modules, "yaml", SimpleNamespace(safe_load=safe_load))
-    assert manifest.safe_load_yaml(path, entry) == b"model: {}\n"
-    safe_load.assert_called_once()
+@pytest.mark.parametrize("kind", ["yaml", "torch", "injected_torch"])
+@pytest.mark.parametrize("mutation", ["replace", "overwrite"])
+def test_loaders_consume_only_verified_bytes_after_disk_mutation(tmp_path, monkeypatch, kind, mutation):
+    template = manifest.RUNTIME_CONFIGS["apollo"] if kind == "yaml" else manifest.RUNTIME_MODELS["apollo"]
+    data = b"model: {}\n" if kind == "yaml" else b"x" * (1024 * 1024) + b"weights"
+    path, entry = _local(tmp_path, template, data)
+    changed = b"!" * len(data)
+    read_verified = manifest._read_verified
 
+    def swap_after_verification(*args):
+        snapshot = read_verified(*args)
+        if mutation == "replace":
+            other = tmp_path / "replacement"
+            other.write_bytes(changed)
+            other.replace(path)
+        else:
+            path.write_bytes(changed)
+        return snapshot
 
-def test_default_torch_loader_uses_cpu_and_weights_only(tmp_path, monkeypatch):
-    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS["apollo"], b"weights")
-    loader = Mock()
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=loader))
-    assert manifest.safe_load_torch(path, entry) is loader.return_value
-    loader.assert_called_once_with(path, map_location="cpu", weights_only=True)
+    def consume(stream, **kwargs):
+        assert path.read_bytes() == changed
+        assert isinstance(stream, io.BytesIO)
+        return stream.read()
+
+    monkeypatch.setattr(manifest, "_read_verified", swap_after_verification)
+    loader = Mock(side_effect=consume)
+    if kind == "yaml":
+        monkeypatch.setitem(sys.modules, "yaml", SimpleNamespace(safe_load=loader))
+        assert manifest.safe_load_yaml(path, entry) == data
+        loader.assert_called_once_with(ANY)
+    else:
+        monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=loader))
+        injected = loader if kind == "injected_torch" else None
+        assert manifest.safe_load_torch(path, entry, loader=injected) == data
+        loader.assert_called_once_with(ANY, map_location="cpu", weights_only=True)
 
 
 @pytest.mark.parametrize("error", [pickle.UnpicklingError("unsafe"), RuntimeError("Unsupported global: GLOBAL")])
@@ -196,7 +297,8 @@ def test_weights_only_failure_has_no_pickle_retry(tmp_path, error):
     with pytest.raises(manifest.UnsafeCheckpointFormat, match="^UNSAFE_CHECKPOINT_FORMAT$") as caught:
         manifest.safe_load_torch(path, entry, loader=loader)
     assert caught.value.__cause__ is error
-    loader.assert_called_once_with(path, map_location="cpu", weights_only=True)
+    loader.assert_called_once_with(ANY, map_location="cpu", weights_only=True)
+    assert isinstance(loader.call_args.args[0], io.BytesIO)
 
 
 def test_unrelated_torch_error_is_not_relabelled_or_retried(tmp_path):
@@ -207,12 +309,20 @@ def test_unrelated_torch_error_is_not_relabelled_or_retried(tmp_path):
     loader.assert_called_once()
 
 
-def test_demucs_format_remains_blocked_even_after_license_clearance(tmp_path):
-    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS["htdemucs"], b"weights")
+@pytest.mark.parametrize("role", manifest.DEMUCS_COMPATIBILITY_EVIDENCE)
+def test_demucs_format_remains_blocked_even_after_license_clearance(tmp_path, monkeypatch, role):
+    path, entry = _local(tmp_path, manifest.RUNTIME_MODELS[role], b"weights")
+    cleared = replace(entry, license_status="approved")
     loader = Mock()
     with pytest.raises(manifest.UnsafeCheckpointFormat, match="^UNSAFE_CHECKPOINT_FORMAT$"):
-        manifest.safe_load_torch(path, replace(entry, license_status="approved"), loader=loader)
+        manifest.safe_load_torch(path, cleared, loader=loader)
     loader.assert_not_called()
+
+    config, yaml = _local(tmp_path, manifest.RUNTIME_CONFIGS[entry.config_role], b"models: []\n")
+    monkeypatch.setattr(manifest, "RUNTIME_MODELS", {role: cleared})
+    monkeypatch.setattr(manifest, "RUNTIME_CONFIGS", {entry.config_role: yaml})
+    with pytest.raises(manifest.UnsafeCheckpointFormat, match="^UNSAFE_CHECKPOINT_FORMAT$"):
+        manifest.verify_all_required({path.name: path, config.name: config}, role)
 
 
 @pytest.mark.parametrize("which", ["model", "config"])

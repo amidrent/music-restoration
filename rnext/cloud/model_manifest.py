@@ -5,8 +5,10 @@ cover the YAML alone; their weights_license describes the paired checkpoint.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
+import io
 import os
 from pathlib import Path
 import pickle
@@ -77,18 +79,41 @@ def _roformer(role, filename, size, digest):
     )
 
 
-def _demucs(role, filename, size, digest):
+@dataclass(frozen=True)
+class DemucsCompatibilityEvidence:
+    """Static observation on the SHA-256-verified archive, not a pickle load."""
+
+    sha256: str
+    unsafe_global: str = "demucs.htdemucs.HTDemucs"
+    method: str = "zipfile.ZipFile + pickletools.genops (GLOBAL, no unpickling)"
+    member: str = "archive/data.pkl"
+    opcode_offset: int = 18
+    verified_date: str = "2026-12-21"
+
+
+DEMUCS_COMPATIBILITY_EVIDENCE = MappingProxyType({
+    "htdemucs_ft_drums": DemucsCompatibilityEvidence(
+        "ba3fe64ae8ef66ac9a4857222ce48efbdc5eb3ad375cb79dd13debee5aaa4066"),
+    "htdemucs_ft_bass": DemucsCompatibilityEvidence(
+        "e57c48e6b0e38af4f7118d7bd08c49f0a0c0edf7d09143bdd902ea0d237303e6"),
+    "htdemucs_ft_other": DemucsCompatibilityEvidence(
+        "ef3bcb9c8b40d14ae5d51b6db2587339cc12c6b77c0be151ce6d69002e087bf2"),
+    "htdemucs_ft_vocals": DemucsCompatibilityEvidence(
+        "f3cf25b222c4eed7cd49dd8b2c9597d50c18bd154090f7b919cfa5f93cf22c49"),
+    "htdemucs": DemucsCompatibilityEvidence(
+        "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4"),
+})
+
+
+def _demucs(role, filename, size, evidence: DemucsCompatibilityEvidence):
     # The author's scientific-only (#327) and personal/research (#384) statements
     # predate the v4 release. The MIT code license is not a v4 weights grant.
     return Artifact(
-        f"https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/{filename}", size, digest,
+        f"https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/{filename}", size, evidence.sha256,
         code_license="MIT", weights_license="research-only-noncommercial", config_role=role,
         attribution="Hybrid Transformer Demucs v4 by Rouard, Massa and Défossez / Meta FAIR",
         license_evidence_url="https://github.com/facebookresearch/demucs/issues/384#issuecomment-1262197483",
-        license_status="unresolved",
-        # All five hash-verified data.pkl files reference this non-tensor class.
-        # Never allowlist model code, even if the license is subsequently cleared.
-        unsafe_global="demucs.htdemucs.HTDemucs",
+        license_status="unresolved", unsafe_global=evidence.unsafe_global,
     )
 
 
@@ -100,20 +125,15 @@ RUNTIME_MODELS = MappingProxyType({
         "mel_band_roformer", "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt", 1_007_816_988,
         "21b9d0958e35b8ebfbe2afe69bbd5444e5ffe2f5d80ae0d583b833d2f3c0d139"),
     "htdemucs_ft_drums": _demucs(
-        "htdemucs_ft", "f7e0c4bc-ba3fe64a.th", 84_141_271,
-        "ba3fe64ae8ef66ac9a4857222ce48efbdc5eb3ad375cb79dd13debee5aaa4066"),
+        "htdemucs_ft", "f7e0c4bc-ba3fe64a.th", 84_141_271, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs_ft_drums"]),
     "htdemucs_ft_bass": _demucs(
-        "htdemucs_ft", "d12395a8-e57c48e6.th", 84_141_271,
-        "e57c48e6b0e38af4f7118d7bd08c49f0a0c0edf7d09143bdd902ea0d237303e6"),
+        "htdemucs_ft", "d12395a8-e57c48e6.th", 84_141_271, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs_ft_bass"]),
     "htdemucs_ft_other": _demucs(
-        "htdemucs_ft", "92cfc3b6-ef3bcb9c.th", 84_141_271,
-        "ef3bcb9c8b40d14ae5d51b6db2587339cc12c6b77c0be151ce6d69002e087bf2"),
+        "htdemucs_ft", "92cfc3b6-ef3bcb9c.th", 84_141_271, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs_ft_other"]),
     "htdemucs_ft_vocals": _demucs(
-        "htdemucs_ft", "04573f0d-f3cf25b2.th", 84_141_271,
-        "f3cf25b222c4eed7cd49dd8b2c9597d50c18bd154090f7b919cfa5f93cf22c49"),
+        "htdemucs_ft", "04573f0d-f3cf25b2.th", 84_141_271, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs_ft_vocals"]),
     "htdemucs": _demucs(
-        "htdemucs", "955717e8-8726e21a.th", 84_141_911,
-        "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4"),
+        "htdemucs", "955717e8-8726e21a.th", 84_141_911, DEMUCS_COMPATIBILITY_EVIDENCE["htdemucs"]),
     "apollo": Artifact(
         "https://huggingface.co/JusperLee/Apollo/resolve/c68bd80fdd9c0d93d2f4a833cb154624f660a561/"
         "pytorch_model.bin", 66_541_845,
@@ -173,52 +193,76 @@ def check_license_policy(entry: Artifact, *, intended_scope: str = PRIVATE_SCOPE
         raise LicenseUnapproved("LICENSE_UNAPPROVED")
 
 
-def _open_regular(path, flags):
-    # A FIFO must not hang verification before fstat can reject it. Let open()
-    # own the descriptor even if constructing a stream fails (e.g. a directory).
-    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+def _open_no_links(path, flags):
+    # Path.parts is purely lexical: never resolve links or collapse '..'.
+    path = Path(path)
+    anchor = "/" if path.is_absolute() else "."
+    parts = path.parts[1:] if path.is_absolute() else path.parts
+    if not parts or ".." in parts:
+        raise ValueError("invalid artifact path")
+    with ExitStack() as directories:
+        parent = None
+        for component in (anchor, *parts[:-1]):
+            parent = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            directories.callback(os.close, parent)
+        # Nonblocking until fstat rejects FIFOs. open() owns the final fd.
+        return os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+
+
+def _verify_into(path: str | Path, entry: Artifact, snapshot: io.BytesIO | None) -> None:
+    try:
+        with open(os.fspath(path), "rb", opener=_open_no_links) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != entry.size_bytes:
+                raise ValueError("expected a regular file of the pinned size")
+            digest = hashlib.sha256()
+            remaining = entry.size_bytes
+            while remaining:
+                chunk = stream.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise ValueError("truncated artifact")
+                digest.update(chunk)
+                if snapshot is not None:
+                    snapshot.write(chunk)
+                remaining -= len(chunk)
+            if stream.read(1) or digest.hexdigest() != entry.sha256:
+                raise ValueError("artifact grew or digest changed")
+    except (OSError, ValueError) as exc:
+        raise ModelHashMismatch("MODEL_HASH_MISMATCH") from exc
 
 
 def verify_artifact(path: str | Path, entry: Artifact) -> None:
-    """Verify a regular local file against its length and streaming SHA-256 pin."""
-    path = Path(path)
-    try:
-        if any(parent.is_symlink() for parent in path.parents):
-            raise ModelHashMismatch("MODEL_HASH_MISMATCH")
-        with open(path, "rb", opener=_open_regular) as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size != entry.size_bytes:
-                raise ModelHashMismatch("MODEL_HASH_MISMATCH")
-            digest = hashlib.sha256()
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-            if stream.tell() != entry.size_bytes or digest.hexdigest() != entry.sha256:
-                raise ModelHashMismatch("MODEL_HASH_MISMATCH")
-    except OSError as exc:
-        raise ModelHashMismatch("MODEL_HASH_MISMATCH") from exc
+    """Preflight a regular file in bounded memory without retaining its bytes."""
+    _verify_into(path, entry, None)
+
+
+def _read_verified(path: str | Path, entry: Artifact) -> io.BytesIO:
+    """Return only the bytes hashed on the original descriptor, never a path."""
+    check_license_policy(entry)
+    snapshot = io.BytesIO()
+    _verify_into(path, entry, snapshot)
+    snapshot.seek(0)
+    return snapshot
 
 
 def safe_load_yaml(path: str | Path, entry: Artifact):
     """Read a verified YAML config with the worker's optional PyYAML dependency."""
-    check_license_policy(entry)
-    verify_artifact(path, entry)
+    snapshot = _read_verified(path, entry)
     import yaml
 
-    with Path(path).open("rb") as stream:
-        return yaml.safe_load(stream)
+    return yaml.safe_load(snapshot)
 
 
 def safe_load_torch(path: str | Path, entry: Artifact, *, loader=None):
     """Load verified CPU weights with torch.load or an equivalent injected loader."""
-    check_license_policy(entry)
-    verify_artifact(path, entry)
+    snapshot = _read_verified(path, entry)
     if entry.unsafe_global:
         raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT")
     if loader is None:
         import torch
         loader = torch.load
     try:
-        return loader(path, map_location="cpu", weights_only=True)
+        return loader(snapshot, map_location="cpu", weights_only=True)
     except pickle.UnpicklingError as exc:
         raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT") from exc
     except RuntimeError as exc:
