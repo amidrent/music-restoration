@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="390" viewBox="0 0 1120 390" role="img" aria-labelledby="title desc">
   <title id="title">Music Restoration v5.1 benchmark results and clipping geometry</title>
-  <desc id="desc">Left: median delta-SDR in dB across 30 hard-clipped public recordings comparing baseline, A-SPADE, SS-PEW, v4-factory, v5-agent-proxy, and v5-rust. Right: illustrative clipped waveform peak versus reconstructed crest and key verified v5.1 metrics.</desc>
+  <desc id="desc">Left: median delta-SDR in dB across 30 cases from 10 hard-clipped public recordings comparing baseline, A-SPADE, SS-PEW, v4-factory, v5-agent-proxy, and v5-rust. Right: illustrative clipped waveform peak versus reconstructed crest and key verified v5.1 metrics.</desc>
   <style>
     text { font-family: "DejaVu Sans", sans-serif; }
     .kicker { font: bold 12px "DejaVu Sans Mono", monospace; letter-spacing: 1.3px; }
@@ -64,7 +64,7 @@
   <rect x="196" y="276" width="330.8" height="22" rx="4" fill="#58C4DD"/>
   <text x="535" y="292" class="val" fill="#58C4DD">19.99 <tspan class="sub" fill="#69D19E">28/30 vs SS-PEW</tspan></text>
 
-  <text x="36" y="362" class="sub">Source: docs/validation/v5/battle-summary.json · scalar-aligned decoded FLAC · 10/10 clean bit-exact</text>
+  <text x="36" y="362" class="sub">Sources: battle-summary.json &amp; battle-cases.csv · decoded FLAC · 10/10 clean bit-exact</text>
 
   <!-- Divider -->
   <line x1="686" y1="30" x2="686" y2="360" stroke="#252B36" stroke-width="1.5"/>

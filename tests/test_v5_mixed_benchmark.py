@@ -27,6 +27,16 @@ def test_limiter_and_clipper_are_independent(case):
     d = diagnosis.diagnose(x, mixed.SR, 24)
     assert d['dynamics']['limited_evidence'] and not d['v5_preserve']
     assert d['clip_diagnosis']['hard_clip_evidence'] == (case.kind == 'composite')
+    if case.kind == 'brickwall':
+        y = mr_dsp.transient_expand(x, x, mixed.SR, strength=mixed.STRENGTH)
+        metrics = diagnosis.metrics(x, y, mixed.SR)
+        assert metrics['dr14_delta'] >= 1.5 and metrics['crest_delta'] >= 1.5
+        assert -.02 <= metrics['corr_delta'] <= .02 and metrics['tp_dbfs'] <= -1
+        assert metrics['spectral_drift_db'] <= .8 and metrics['pumping_p95_db'] <= 2
+        assert not metrics['spikes'] and not metrics['clips']
+        stereo = stereo_safety.evaluate_stereo_safety(x, x, y, mixed.SR, is_defect=True)
+        gates = stereo_safety.check_stereo_safety_gates(stereo['metrics'], is_defect=True, require_pre_gain=False)
+        assert gates['passed'], gates['violations']
 
 
 def test_active_windows_survive_quiet_intro_outro_padding():
@@ -40,16 +50,6 @@ def test_active_windows_survive_quiet_intro_outro_padding():
     assert d_base['dynamics']['limited_evidence'] and d_pad['dynamics']['limited_evidence']
     assert d_pad['dynamics']['crest_db'] > d_base['dynamics']['crest_db'] + 4.0
     assert d_pad['dynamics']['active_crest_db'] == pytest.approx(d_base['dynamics']['active_crest_db'], abs=0.05)
-    if case.kind == 'brickwall':
-        y = mr_dsp.transient_expand(x, x, mixed.SR, strength=mixed.STRENGTH)
-        metrics = diagnosis.metrics(x, y, mixed.SR)
-        assert metrics['dr14_delta'] >= 1.5 and metrics['crest_delta'] >= 1.5
-        assert -.02 <= metrics['corr_delta'] <= .02 and metrics['tp_dbfs'] <= -1
-        assert metrics['spectral_drift_db'] <= .8 and metrics['pumping_p95_db'] <= 2
-        assert not metrics['spikes'] and not metrics['clips']
-        stereo = stereo_safety.evaluate_stereo_safety(x, x, y, mixed.SR, is_defect=True)
-        gates = stereo_safety.check_stereo_safety_gates(stereo['metrics'], is_defect=True, require_pre_gain=False)
-        assert gates['passed'], gates['violations']
 
 
 def test_phase_double_can_pass_dynamics_but_fail_frozen_itd_gate():

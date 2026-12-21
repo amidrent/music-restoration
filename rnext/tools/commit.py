@@ -184,25 +184,28 @@ def _track(state: ToolState, job: Job, track: Track, entry: dict, trials: list[d
 
 def _headroom(job, tracks):
     protected = [t['id'] for t in tracks if not t['qa'].data['accepted']]
+    unreviewed = [t for t in tracks if t['approved'] is None]
     plan = {'gain_db': 0., 'preserve_gain': bool(protected) and not job.allow_clean_trim}
-    if job.allow_clean_trim and all(t['approved'] is None for t in tracks):
+    if job.allow_clean_trim and len(unreviewed) == len(tracks):
         # An authorized uniform trim is possible only if it cannot invalidate a listen.
         with use_backend(job.backend):
             try:
                 plan = quality.plan_album(tracks, allow_clean_trim=True)
             except ValueError as exc:
                 raise quality.SafetyError('invalid uniform album headroom') from exc
-    elif job.allow_clean_trim and protected:
-        # Mixed plans never mutate reviewed masters after QA; trim only unreviewed
-        # identity tracks with one uniform attenuation so every file clears -1 dBTP.
+    elif job.allow_clean_trim and unreviewed:
+        # Mixed plans never mutate reviewed masters (including reviewed no-ops) after QA;
+        # trim only unreviewed identity tracks with one uniform attenuation using the
+        # same full true-peak meter set enforced by quality.verify().
         with use_backend(job.backend):
             worst = -240.
-            for t in tracks:
-                if not t['qa'].data['accepted']:
-                    tp = float(t['diagnosis'].data['tp_dbfs'])
-                    if not np.isfinite(tp):
-                        raise quality.SafetyError(f"{t['id']}: invalid identity peak")
-                    worst = max(worst, tp)
+            for t in unreviewed:
+                x, sr = quality.decode(t['source'])
+                meters = peaks.measure(x, sr, quality.true_peak_dbfs(x, sr), backend='rust')
+                tp = max(meters.values())
+                if not np.isfinite(tp):
+                    raise quality.SafetyError(f"{t['id']}: invalid identity peak")
+                worst = max(worst, tp)
             gain = quality.album_attenuation(worst)
             if gain:
                 plan['identity_gain_db'] = gain

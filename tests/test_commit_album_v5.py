@@ -326,23 +326,49 @@ def test_mixed_plan_allow_clean_trim_preserves_reviewed_master(tmp_path):
     np.testing.assert_array_equal(delivered_01, reviewed_01)
 
 
+def test_mixed_plan_identity_trim_does_not_mutate_reviewed_noop(tmp_path):
+    hot_clean = _noise()
+    hot_clean[1000, :] = .96
+    reviewed_clean = _noise(dc=.04)
+    root = tmp_path / 'noop_trim'
+    root.mkdir()
+    a = Album(root, reviewed_clean, hot_clean, allow_clean_trim=True)
+    noop = a.render('identity', track='001')
+    assert noop['no_op'] and a.listen(noop)['accepted']
+    result = a.call('commit_album', plan=[_entry(noop['candidate_id'], '001'), _entry(track='002')])
+    report = json.loads((a.dest / 'report.json').read_text())
+    assert report['identity_gain_db'] < 0 and result['max_tp_dbtp'] <= -1.0
+    delivered_01 = decode(sorted(a.dest.glob('*.flac'))[0])[0]
+    source_01 = decode(sorted(a.source.glob('*.flac'))[0])[0]
+    np.testing.assert_array_equal(delivered_01, source_01)
+
+
 def test_limits_checks_new_spike_on_delivered_pcm_when_trimmed():
     rng = np.random.default_rng(7)
     x = (.4 * rng.standard_normal((SR, 2))).clip(-.5, .5)
+    # Force a large legitimate source jump (1.10 -> 0.55 after 0.5x trim).
+    x[500, 0] = -0.55
+    x[501, 0] = 0.55
     # A clean attenuated transient passes when spike_pcm is the delivered PCM,
-    # while a genuine click injected into the delivered PCM still fails new_spike.
+    # while a genuine click injected into the delivered PCM (even a moderate 1.05 jump
+    # on a 0.5x-scaled 1.10 source jump) still fails new_spike.
     y_hot = x.copy()
     y_hot[1000, 0] = 1.6
     y_hot[1001, 0] = -1.6
     prof = {'lufs_i': quality.integrated_lufs(x, SR), 'tp_dbfs': quality.true_peak_dbfs(x, SR),
             'correlation': quality.correlation(x)}
     delivered_ok = y_hot * 0.25
-    issues_ok, _ = quality._limits(x, y_hot, SR, prof, preserve_gain=False, spike_pcm=delivered_ok)
+    issues_ok, _ = quality._limits(x, y_hot, SR, prof, preserve_gain=False, spike_pcm=delivered_ok, spike_scale=0.25)
     assert 'new_spike' not in issues_ok
+    delivered_mod = x * 0.5
+    delivered_mod[500, 0] = -0.525
+    delivered_mod[501, 0] = 0.525
+    issues_mod, _ = quality._limits(x, y_hot, SR, prof, preserve_gain=False, spike_pcm=delivered_mod, spike_scale=0.5)
+    assert 'new_spike' in issues_mod
     delivered_bad = x.copy()
     delivered_bad[2000, 0] = 0.99
     delivered_bad[2001, 0] = -0.99
-    issues_bad, _ = quality._limits(x, y_hot, SR, prof, preserve_gain=False, spike_pcm=delivered_bad)
+    issues_bad, _ = quality._limits(x, y_hot, SR, prof, preserve_gain=False, spike_pcm=delivered_bad, spike_scale=1.0)
     assert 'new_spike' in issues_bad
 
 

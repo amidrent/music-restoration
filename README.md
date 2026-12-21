@@ -1,6 +1,6 @@
 # Music Restoration v5.1
 
-Music Restoration repairs diagnosed defects in authorized lossless albums without altering clean recordings. It pairs a **Rust/PyO3** DSP core (`20–24×` faster than the Python reference on real stereo music) with a sealed tool API (`mr tools` JSON CLI and `mr tools-mcp` stdio server), comparative **2-way / 3-way native Audio-QA**, verified lossless output, and blind ABX reports. `mr add-album --auto` stays available as the deterministic baseline.
+Music Restoration repairs diagnosed defects in authorized lossless albums without altering clean recordings. It pairs a **Rust/PyO3** DSP core (`20–24×` faster than the Python reference on the `bench.py` synthetic stereo music fixture) with a sealed tool API (`mr tools` JSON CLI and `mr tools-mcp` stdio server), comparative **2-way / 3-way native Audio-QA**, verified lossless output, and blind ABX reports. `mr add-album --auto` stays available as the deterministic baseline.
 
 ```bash
 mr add-album "Artist - Album"          # v5.1 Rust backend (default)
@@ -16,17 +16,17 @@ Live runs query metadata services, send matched audio excerpts for paid Audio-QA
 
 ![Declipping median delta-SDR across 30 hard-clipped recordings and verified v5.1 dynamics gates](docs/assets/v5-restoration-results.svg)
 
-All declipping comparisons use scalar-aligned decoded FLACs on 10 public 44.1 kHz mono recordings with artificial hard clipping at 7, 15, and 20 dB input SDR (`n = 30`; 21 holdout cases). Full tables live in [battle-summary.json](docs/validation/v5/battle-summary.json) and [mixed-summary.json](docs/validation/v5/mixed-summary.json).
+All declipping comparisons use scalar-aligned decoded FLACs on 10 public 44.1 kHz mono recordings with artificial hard clipping at 7, 15, and 20 dB input SDR (`n = 30`; 21 holdout cases). Summary JSONs live in [battle-summary.json](docs/validation/v5/battle-summary.json) and [mixed-summary.json](docs/validation/v5/mixed-summary.json); per-case CSV tables live in [battle-cases.csv](docs/validation/v5/battle-cases.csv) and [mixed-cases.csv](docs/validation/v5/mixed-cases.csv).
 
 | Arm | Clean controls | ΔSDR (all 30) | ΔSDR (21 holdout) | Baseline | A-SPADE | SS-PEW | Notes |
 |---|---|---:|---:|---:|---:|---:|---|
 | `v4-factory` (Python) | `10/10` bit-exact | `19.364 dB` | `17.287 dB` | `30/30` | `30/30` | `25/30` | deterministic baseline |
 | `v5-agent-proxy` (non-LLM) | `10/10` bit-exact | `19.824 dB` | `17.287 dB` | `30/30` | `30/30` | `26/30` | STFT L1/L2 heuristic; `rounded_floor_passed: false` |
-| **`v5-rust` (`v5_tuned`)** | **`10/10` bit-exact** | **`19.994 dB`** | **`17.789 dB`** | **`30/30`** | **`30/30`** | **`28/30`** | default fast backend |
+| **`v5-rust` (`v5_tuned`)** | **`10/10` bit-exact** | **`19.994 dB`** | **`17.789 dB`** | **`30/30`** | **`30/30`** | **`28/30`** | default backend with `--auto` |
 
-- **Rust/PyO3 speedup (44.1 kHz stereo music, 400 iterations):** `30 s` `249.54 s → 10.55 s` (`23.6×`); `180 s` `1631.27 s → 81.61 s` (`20.0×`), with byte-exact output PCM SHA-256 parity against Python.
+- **Rust/PyO3 speedup (`bench.py` synthetic 44.1 kHz stereo music, 400 iterations):** `30 s` `249.54 s → 10.55 s` (`23.6×`); `180 s` `1631.27 s → 81.61 s` (`20.0×`), with byte-exact output PCM SHA-256 parity against Python.
 - **Mixed loudness-war stereo suite:** minimum `DR14` delta `+2.090 dB` (`2.089684 dB`), minimum `crest` delta `+2.173 dB` (`2.173349 dB`), `2/2` dense-clean controls bit-exact (`0` false-positive edits), max `|corr_delta| = 0.0033`, max spectral anchor drift `0.174 dB`, max `pumping_p95 = 0.461 dB`, `0` new edge clicks, max `TP = -2.575 dBTP`.
-- **Live real-album E2E (`v5.1`, closes `UDN-2`):** *Thousand Foot Krutch — The End Is Where We Begin* (15 lossless CD FLACs, genuine `transcode_screen=false` on all 15) — `12/15` tracks restored (`3` preserved as uniform-trimmed `identity`), `12/12` full-track 2-way `gpt-6.3-astra` `pass` verdicts (`0` defects, `0` vetoes), `max_tp_dbtp = -1.046 dBTP`, `arc_drift_lu = 0.031 LU`, `0` new edge clicks, `14/15` synced lyrics, **`$0.222` estimated spend** (`$1.551` reserved within `$2.00` cap, `0 CU`, `ADB: skipped_no_device`). On *Courtesy Call* (`009`): `DR14 5.15 → 6.11 (+0.95 dB)`, `crest 9.67 → 10.62 (+0.95 dB)`, `TP +1.34 → -1.06 dBTP`. Receipt: [v51-tfk-live.json](docs/validation/v5/v51-tfk-live.json).
+- **Live real-album E2E (`v5.1`, closes `UDN-2`):** *Thousand Foot Krutch — The End Is Where We Begin* (15 lossless CD FLACs, genuine `transcode_screen=false` on all 15) — `12/15` tracks restored (`3` preserved as uniform-trimmed `identity` at `-2.91 dB`), `12/12` full-scope 2-way `gpt-6.3-astra` `pass` verdicts (`<= 15 s` excerpt window, `0` defects, `0` vetoes), `max_tp_dbtp = -1.046 dBTP`, gain-compensated residual `arc_drift_lu = 0.031 LU`, **delivered inter-track loudness shift `5.728 LU`** (`014`: `-2.10 LU` vs `011`: `-7.83 LU` due to per-track peak trim to `-1.06 dBTP` — use ReplayGain/SoundCheck for level-matched playback), `0` new edge clicks, `14/15` synced lyrics, **`$0.222` estimated spend** (`$1.551` reserved within `$2.00` cap, `0 CU`, `ADB: skipped_no_device`). On *Courtesy Call* (`009`): `DR14 5.15 → 6.11 (+0.95 dB)`, `crest 9.67 → 10.62 (+0.95 dB)`, `TP +1.34 → -1.06 dBTP`. Receipt: [v51-tfk-live.json](docs/validation/v5/v51-tfk-live.json).
 - **Perceptual metrics caveat:** no verified open-source PEAQ or ViSQOL binary is installed on the build host. `battle-summary.json` records `PEAQ: {"available": false, "fabricated": false}` alongside multi-scale spectral convergence, 50 ms envelope error, first-difference error, Log-Spectral Distance (LSD), 30-band RMS gap, and FFmpeg EBU R128.
 - **Honest proxy note:** `v5-agent-proxy` picks candidates by minimum normalized STFT `L1/L2` sparsity from candidate `y` alone, so it picked `v4_default` on 22/30 tracks (`26/30` vs SS-PEW). Its holdout median (`17.286999 dB`) beats exact unrounded `v4-factory` (`17.286821 dB`) and misses the rounded `17.287` display constant by `9.0e-7 dB`.
 
@@ -75,7 +75,7 @@ init_job → analyze_album → extract_excerpt → render_candidate → compare_
 ```
 
 - **Local safety rails before commit:** diagnosis-gated edits (`v5_preserve` tracks remain `identity`), stereo correlation (`±0.02`), ITD/ILD/L-R consistency, `<= 0.8 dB` spectral anchor drift, `pumping_p95 <= 2.0 dB`, gapless seam click checks, and `<= -1.0 dBTP` true-peak ceiling.
-- **Fail-closed Audio-QA:** every non-identity track requires a full-track 2-way `pass` verdict bound to the exact source and candidate SHA-256 before tagging. A `flag` or `unsure` retains the original. Provider errors or budget exhaustion stop publication until explicit resume.
+- **Fail-closed Audio-QA:** every non-identity track requires a full-scope 2-way `pass` verdict (listening on a selected `<= 15 s` excerpt window, bound to exact full-track source and candidate SHA-256) before tagging. A `flag` or `unsure` retains the original. Provider errors or budget exhaustion stop `commit_album` with `AUDIO_QA_STOPPED` (`mr resume` applies to `--auto` CLI jobs).
 - **Mixed-album headroom:** reviewed masters are never mutated after QA. With explicit `allow_clean_trim: true`, unreviewed `identity` tracks exceeding `-1.0 dBTP` receive one uniform attenuation so the entire release clears the ceiling without shifting reviewed tracks.
 - **Isolated Colab plugin:** GPU/neural candidates live behind `rnext/plugins/colab.py` and stay disabled (`0 CU`) unless explicitly enabled with `--enable-colab`.
 

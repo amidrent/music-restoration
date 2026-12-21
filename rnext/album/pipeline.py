@@ -225,7 +225,7 @@ def _tag_one(item, release, total, plan, catalog, out):
     choice = item["qa"].data
     proposal = item["proposal"].path
     diagnosis = item["diagnosis"].data
-    track_plan = (plan if choice["accepted"] or "identity_gain_db" not in plan
+    track_plan = (plan if choice["accepted"] or item.get("approved") is not None or "identity_gain_db" not in plan
                   else {**plan, "gain_db": plan["identity_gain_db"]})
     if plan.get("exact_qa") and choice["accepted"]:
         # A full-track tool candidate is already a lossless, peak-controlled master.
@@ -478,6 +478,12 @@ def finalize_album(state, job, request, tracks, choices, plan, root, ranking, se
     arc = max(shifts) - min(shifts)
     if not np.isfinite(arc) or arc > quality.MAX_ARC_LU:
         raise quality.SafetyError(f"inter-track loudness arc changed: arc_drift_lu={arc}")
+    delivered_shifts = [
+        r["qc"]["lufs"] - r["diagnosis"]["lufs_i"]
+        for r in records
+        if r["qc"].get("lufs") is not None and r["diagnosis"].get("lufs_i") is not None
+    ]
+    delivered_arc = (max(delivered_shifts) - min(delivered_shifts)) if delivered_shifts else 0.
     # A sealed tool job cannot authorize reads from an adjacent masters/ directory.
     comparisons = [] if tool_ledger else masters.evaluate(state, job, root, tracks)
     summary = {"schema": "mr-album/v5" if tool_ledger else "mr-album/v4", "job": job,
@@ -487,7 +493,7 @@ def finalize_album(state, job, request, tracks, choices, plan, root, ranking, se
                "boundaries": boundaries,
                "new_edge_clicks": sum(b["new_click"] for b in boundaries),
                "max_tp_dbtp": max([r["qc"]["tp_dbtp"] for r in records] + [s["tp_dbtp"] for s in boundaries]),
-               "arc_drift_lu": arc, "tracks": records, "gpu": gpu.data if gpu else {"status": "disabled"},
+               "arc_drift_lu": arc, "delivered_arc_drift_lu": delivered_arc, "tracks": records, "gpu": gpu.data if gpu else {"status": "disabled"},
                "spend_or_reserved_micro": {c: ledger.spent(scope, c) for c in ("CU", "USD")}}
     if tool_ledger:
         summary["job_id"] = scope

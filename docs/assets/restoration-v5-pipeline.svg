@@ -23,7 +23,7 @@
   <text x="56" y="104" class="kicker" fill="#58C4DD">01 / RUST + PyO3 CORE</text>
   <text x="56" y="128" class="h">crates/mr-dsp</text>
   <text x="56" y="150" class="b">Hot kernels compiled natively via</text>
-  <text x="56" y="168" class="b">maturin (Python 3.10–3.12).</text>
+  <text x="56" y="168" class="b">maturin (Python ≥ 3.10; CI 3.10/3.12).</text>
 
   <rect x="56" y="188" width="280" height="28" rx="6" fill="#1E3340"/>
   <text x="68" y="206" class="chip" fill="#58C4DD">multiscale_declip</text>
@@ -62,7 +62,7 @@
 
   <rect x="420" y="240" width="134" height="44" rx="6" fill="#2A261D"/>
   <text x="432" y="260" class="chip" fill="#F4C44E">transient_expand</text>
-  <text x="432" y="276" class="mono">tanh cap ≤ 0.8 dB</text>
+  <text x="432" y="276" class="mono">anchor ≤ 0.8 dB</text>
 
   <rect x="566" y="240" width="134" height="44" rx="6" fill="#2A261D"/>
   <text x="578" y="260" class="chip" fill="#E69F00">hf_preview</text>

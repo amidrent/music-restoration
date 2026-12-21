@@ -168,10 +168,19 @@ def test_limited_evidence_exact_boundaries_and_active_denominator():
     assert thresh == .005 and hot_thresh == .0015 and diagnosis.LIMITED_HOT_TP_DBFS_MIN == -1.0
     assert limited(6.999999, 10.499999, thresh)
     assert limited(6.999999, 10.499999, hot_thresh, tp_dbfs=-1.0)
-    assert not any([limited(None, 9, 1.), limited(7., 9., thresh), limited(6., 10.5, thresh),
+    assert limited(6., 9., np.nextafter(thresh, 0.), tp_dbfs=0.0)
+    assert not any([limited(None, 9, 1.), limited(float('nan'), 9, 1.),
+                    limited(6., float('nan'), 1.), limited(6., 9., float('nan'), tp_dbfs=0.0),
+                    limited(6., 9., hot_thresh, tp_dbfs=float('nan')),
+                    limited(7., 9., thresh), limited(6., 10.5, thresh),
+                    limited(7., 9., hot_thresh, tp_dbfs=-1.0),
+                    limited(6., 10.5, hot_thresh, tp_dbfs=-1.0),
                     limited(6., 9., np.nextafter(thresh, 0.)),
                     limited(6., 9., np.nextafter(hot_thresh, 0.), tp_dbfs=0.0),
                     limited(6., 9., hot_thresh, tp_dbfs=np.nextafter(-1.0, -2.0))])
+    empty = np.empty((0, 2), dtype=np.float64)
+    assert diagnosis.near_ceiling_density(empty, 1000) == 0.
+    assert diagnosis.active_crest_db(empty, 1000) == 0.
     # Only one channel reaches the global peak. Quiet trailing frames (100 ms each)
     # contain a lone full-height sample and must neither count nor dilute active density/crest.
     x = np.full((1000, 2), .5)

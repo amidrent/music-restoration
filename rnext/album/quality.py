@@ -133,7 +133,7 @@ def _edge_envelope(y, source, sr, left, right, *, strict=False):
             y[sl] = source[sl] + wet * (y[sl] - source[sl])
 
 
-def _limits(x, y, sr, profile, *, preserve_gain, spike_pcm=None):
+def _limits(x, y, sr, profile, *, preserve_gain, spike_pcm=None, spike_scale=1.):
     if x.shape != y.shape or not np.isfinite(y).all():
         return ["invalid_pcm"], {}
     corr = correlation(y)
@@ -158,15 +158,18 @@ def _limits(x, y, sr, profile, *, preserve_gain, spike_pcm=None):
         reasons.append("peak_growth")
     # Gate new isolated jumps separately from large legitimate source transients.
     # When a reviewed master baked in headroom attenuation (output_gain_db < 0),
-    # inspect the actual delivered PCM rather than re-amplifying transient peaks past 0 dBFS.
+    # compare delivered PCM against the source scaled by the same gain so neither
+    # re-amplified peaks false-positive nor newly introduced moderate spikes slip through.
     check = y if spike_pcm is None else spike_pcm
+    src_scale = 1. if spike_pcm is None else float(spike_scale)
     step = 0.
     excess = 0.
     for left in range(0, len(check)-1, 524288):
         sl = slice(left, left+524289)
         jumps = abs(np.diff(check[sl], axis=0))
         step = max(step, float(jumps.max()))
-        excess = max(excess, float((jumps - np.maximum(.95, abs(np.diff(x[sl], axis=0)) + .05)).max()))
+        src_jumps = abs(np.diff(x[sl], axis=0)) * src_scale
+        excess = max(excess, float((jumps - np.maximum(.95, src_jumps + .05)).max()))
     if excess > 0:
         reasons.append("new_spike")
     return reasons, {"candidate_lufs": level, "change_lu": change, "pre_gain_tp": peak,
@@ -387,7 +390,8 @@ def verify(path, delivered, diagnosis, decision, candidate, plan):
     gain_scale = 10**(gain_db / 20)
     issues, metrics = _limits(source, actual / gain_scale, sr, diagnosis,
                               preserve_gain=changed and plan.get("preserve_gain", False),
-                              spike_pcm=actual if (exact and changed and gain_db < 0) else None)
+                              spike_pcm=actual if (exact and changed and gain_db < 0) else None,
+                              spike_scale=gain_scale)
     if issues:
         raise SafetyError(f"encoded QC failed {issues}: {metrics}")
     level, before = integrated_lufs(actual, sr), diagnosis["lufs_i"]
@@ -416,7 +420,7 @@ def verify_boundaries(tracks, paths, plan):
         qa_data = qa.data if qa is not None else {}
         item_gain_db = (float(plan["gain_db"]) + float(qa_data.get("output_gain_db", 0.))
                         + float(qa_data.get("repair_level_match_db", 0.))
-                        if (strict and qa_data.get("accepted"))
+                        if (strict and (qa_data.get("accepted") or item.get("approved") is not None))
                         else float(plan.get("identity_gain_db", plan["gain_db"])))
         item_gain = 10**(item_gain_db / 20)
         fmt = (rate, dst.shape[1])
