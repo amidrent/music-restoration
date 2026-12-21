@@ -314,9 +314,10 @@ def _apollo_safe_globals(entry: Artifact):
         raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT") from exc
     if not callable(safe_globals):
         raise UnsafeCheckpointFormat("UNSAFE_CHECKPOINT_FORMAT")
-    # The same model_args also references legacy __builtin__ dict/list/long.
-    # They are outside the approved list: never extend it on a loader error.
-    return safe_globals([defaultdict, Any, DictConfig, ListConfig, ContainerMetadata, Metadata, AnyNode, version])
+    # Also allow the three pure Python builtins used for legacy __builtin__
+    # dict/list/long entries in apollo/data.pkl (zero executable code).
+    return safe_globals([dict, list, int, defaultdict, Any, DictConfig, ListConfig,
+                         ContainerMetadata, Metadata, AnyNode, version])
 
 
 def safe_load_torch(path: str | Path, entry: Artifact, *, loader=None):

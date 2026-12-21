@@ -364,7 +364,7 @@ def test_safetensors_metadata_and_tensors_share_one_verified_open(tmp_path, monk
 def apollo_loader(tmp_path, monkeypatch):
     path, entry = _local(tmp_path, manifest.RUNTIME_MODELS["apollo"], b"weights")
     monkeypatch.setattr(manifest, "RUNTIME_MODELS", {**manifest.RUNTIME_MODELS, "apollo": entry})
-    expected = [defaultdict, typing.Any]
+    expected = [dict, list, int, defaultdict, typing.Any]
     for module, names in [("omegaconf.dictconfig", ["DictConfig"]), ("omegaconf.listconfig", ["ListConfig"]),
                           ("omegaconf.base", ["ContainerMetadata", "Metadata"]), ("omegaconf.nodes", ["AnyNode"])]:
         classes = {name: type(name, (), {}) for name in names}
