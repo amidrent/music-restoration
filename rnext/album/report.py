@@ -215,9 +215,10 @@ def _companion(row):
 
 
 def _second_opinion(result):
-    status = result.get('verdict', result['status'])
-    return (f'<p><span class="badge second" data-check="second_critic">Second critic · '
-            f'{escape(result["model"])} · {escape(status)}</span> {escape(result.get("evidence", ""))}</p>')
+    status = result.get('verdict') or result.get('status') or 'Unknown'
+    label = ' · '.join(filter(None, ('Second critic', result.get('model'), status)))
+    return (f'<p><span class="badge second" data-check="second_critic">{escape(label)}</span> '
+            f'{escape(result.get("evidence", ""))}</p>')
 
 
 def _stem_recipe(params):

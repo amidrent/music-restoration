@@ -297,7 +297,33 @@ def _verdict(doc, n_clips=2):
     return {**answer, "accepted": accepted, "status": "native", "model": doc["model"]}
 
 
+def listening_veto(result, label=None):
+    """Recognize explicit negative judgments, not a skip or losing a comparison."""
+    def negative(row):
+        return row.get('verdict') in ('flag', 'unsure') or bool(row.get('defects'))
+
+    if negative(result) or negative(result.get('second_critic', {})):
+        return True
+    # Three-way mock results are always unsure and are not listening evidence.
+    return result.get('status') == 'native' and any(
+        negative(item) for item in result.get('candidates', ()) if label is None or item['id'] == label)
+
+
+def _settle_listen(state, scope, attempt, charge, result, binding):
+    # A crash after provider settlement but before save_verdict must not leave an
+    # older, shielded pass usable. Record the exact vetoed pairs with the charge.
+    if binding and binding.get('scope') == 'full' and result.get('status') == 'native':
+        vetoes = [[binding['source_sha256'], digest] for label, digest in zip('BC', binding['candidates'])
+                  if listening_veto(result, label)]
+        if vetoes:
+            result['veto_pairs'] = vetoes
+    state.settle(scope, 'USD', attempt, charge, result)
+
+
 def _utc(text):
+    # Python 3.10's fromisoformat does not yet recognize the UTC designator.
+    if isinstance(text, str) and text.endswith('Z'):
+        text = text[:-1] + '+00:00'
     stamp = datetime.fromisoformat(text)
     if stamp.utcoffset() != timedelta(0):
         raise ValueError('expected UTC timestamp')
@@ -400,7 +426,7 @@ class GeminiCritic:
             result = dict(failed, status='request_or_response_error')
         result.update(usd_micro=charge, reservation_usd_micro=RESERVE_USD_MICRO,
                       request_sha256=attempt, usage=usage)
-        self.state.settle(self.scope, 'USD', attempt, charge, result)
+        _settle_listen(self.state, self.scope, attempt, charge, result, binding)
         return result
 
 
@@ -486,5 +512,5 @@ class NativeCritic:
             result = {"accepted": False, "status": "request_or_response_error"}
         result.update(usd_micro=charge, reservation_usd_micro=maximum,
                       request_sha256=request, usage=usage if charge is not None else {})
-        self.state.settle(self.scope, "USD", attempt, charge, result)
+        _settle_listen(self.state, self.scope, attempt, charge, result, binding)
         return result

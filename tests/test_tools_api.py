@@ -364,7 +364,7 @@ def test_colab_discovery_and_add_album_double_opt_in(tmp_path):
         (False, True, 4_000_000, True),
         (False, True, 10_000_000, True),
     ]:
-        key = _start(tmp_path, dict(args, offline=offline, enable_colab=flag, cu_cap_micro=cap))['job_id']
+        key = _start(tmp_path, dict(args, offline=offline, drive=False, enable_colab=flag, cu_cap_micro=cap))['job_id']
         names = {r['name'] for r in handlers.list_tools(work, key)}
         assert (gpu_tools <= names) is allowed
         if not allowed:

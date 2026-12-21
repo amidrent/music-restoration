@@ -66,6 +66,8 @@ def check_apollo_tags(path, source_sha256):
 def _apollo(state, job, track, key):
     track = job.track(track.track_id)  # Also recheck the sealed original MP3, not just its staging file.
     row = _full(state, job, track, key)
+    if state.pair_vetoed(job, track.sha256, row['sha256']):
+        raise ToolError('SAFETY_RAIL_FAILED', f'{track.track_id}: Apollo companion vetoed by Audio-QA')
     paths = job.apollo_paths(track, key)
     expected = apollo_fields(track)
     if (row.get('preview_artifacts') != {k: str(v) for k, v in paths.items()}

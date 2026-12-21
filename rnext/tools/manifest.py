@@ -300,10 +300,24 @@ class ToolState(State):
         with self.db:
             for label, candidate in zip('BC', candidates):
                 accepted = result['accepted'] and result.get('winner', 'B') == label
+                decision = dict(result, accepted=accepted)
+                if len(candidates) == 2:
+                    decision['candidate_label'] = label
                 self.db.execute('INSERT OR REPLACE INTO tool_verdicts VALUES(?,?,?,?,?,?,?,?,?,?)', (
                     job.job_id, candidate['candidate_id'], candidate['source_sha256'], candidate['sha256'],
                     candidate['scope'], canonical(window), result['model'], result['request_sha256'],
-                    1 + len(candidates), canonical(dict(result, accepted=accepted))))
+                    1 + len(candidates), canonical(decision)))
+
+    def pair_vetoed(self, job: Job, source_sha256: str, candidate_sha256: str) -> bool:
+        """Passes are candidate-specific, but every alias of a vetoed full pair is blocked."""
+        rows = self.db.execute('''SELECT result FROM tool_verdicts WHERE job_id=? AND scope='full'
+            AND source_sha256=? AND candidate_sha256=?''', (job.job_id, source_sha256, candidate_sha256))
+        for raw, in rows:
+            result = json.loads(raw)
+            if critic.listening_veto(result, result.get('candidate_label')):
+                return True
+        pair = [source_sha256, candidate_sha256]
+        return any(pair in answer.get('veto_pairs', ()) for answer in self.answers(job.job_id, 'USD').values())
 
     def full_verdict(self, job: Job, track_id: str, candidate_id: str) -> dict | None:
         """Only an exact, verified, single-candidate full listen can authorize publication."""
@@ -315,6 +329,8 @@ class ToolState(State):
         stem_mix = any(s['tool'] == 'stem_mix' for s in candidate['steps'])
         if not self.matches_pin(job.job_id, 'candidate:' + candidate_id, candidate, required=stem_mix):
             raise ToolError('HASH_MISMATCH', 'candidate provenance changed since rendering')
+        if self.pair_vetoed(job, track.sha256, candidate['sha256']):
+            return None
         row = self.db.execute('''SELECT result,model,excerpt_window FROM tool_verdicts WHERE job_id=? AND candidate_id=?
             AND source_sha256=? AND candidate_sha256=? AND scope='full' AND n_clips=2
             ORDER BY rowid DESC LIMIT 1''', (job.job_id, candidate_id, track.sha256, candidate['sha256'])).fetchone()

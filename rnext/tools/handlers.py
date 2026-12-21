@@ -19,6 +19,7 @@ from rnext.album.store import BudgetExceeded, canonical, exclusive, fingerprint,
 from rnext.dsp import mastering, stem_dsp, stems
 from rnext.dsp.multiband_expand import ANCHOR_DB
 from rnext.dsp.rust_backend import use_backend
+from rnext.plugins.colab import MIN_ALLOC_RESERVE, ColabPlugin
 from rnext.tools import commit, diagnosis, schema
 from rnext.tools.manifest import (Job, ToolError, ToolState, Track, apollo_fields, apollo_sidecar,
                                   safe_path, work_root)
@@ -79,9 +80,12 @@ def init_job(work_dir: Path, *, album_name: str, input_roots: list[str], dest_lo
              allow_clean_trim: bool, require_metadata: bool, enable_colab: bool,
              cu_cap_micro: int, backend: str, allow_lossy_input=False, second_critic=None) -> dict:
     """Seal the source inventory, destinations and spend limits. MP3 staging is companion-only."""
+    if allow_lossy_input:
+        if not ColabPlugin(enable_colab, cu_cap_micro, offline=offline).enabled:
+            raise ToolError('INVALID_ARGUMENT', 'MP3 staging requires online Colab and a 4–10 CU cap')
+        if phone_serial is not None:
+            raise ToolError('INVALID_ARGUMENT', 'phone delivery requires root-level masters, not MP3 companions')
     from rnext.album import delivery
-    if allow_lossy_input and (offline or not enable_colab):
-        raise ToolError('INVALID_ARGUMENT', 'MP3 staging requires an online Colab opt-in')
     roots = [safe_path(root) for root in input_roots]
     dest, work = safe_path(dest_local), work_root(work_dir)
     # Validate before even creating the WAL, not after writing inside an input root.
@@ -97,6 +101,9 @@ def init_job(work_dir: Path, *, album_name: str, input_roots: list[str], dest_lo
         if dest.exists():  # A reserved state filename may just have been created.
             raise ToolError('PATH_FORBIDDEN', 'destination conflicts with private state')
         tracks = _tracks(roots, lossy=allow_lossy_input)
+        # Every track must have a companion. Settled usage never recycles a reservation.
+        if allow_lossy_input and len(tracks) * MIN_ALLOC_RESERVE > cu_cap_micro:
+            raise ToolError('INVALID_ARGUMENT', 'CU cap cannot cover an Apollo reservation for every MP3')
         if drive:
             remote = delivery.Drive()
             remote.account()
@@ -284,7 +291,6 @@ def colab_tool(state: ToolState, job: Job) -> dict:
 def _dispatch(state, job, track, task, output, options):
     """Use the T4 ledger and its fixed download allowlist; never follow worker-supplied paths."""
     from rnext.cloud import model_manifest, v6_worker
-    from rnext.plugins.colab import MIN_ALLOC_RESERVE
 
     source = job.verify(track.path, track.sha256, scratch=job.allow_lossy_input)
     names = v6_worker.artifact_names(task, source)

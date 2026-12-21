@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import requests
 
-from rnext.album import critic, gpu, metadata, quality
+from rnext.album import critic, gpu, metadata, quality, report
 from rnext.album.pcm import decode, write_flac24
 from rnext.album.store import canonical, inventory, sha256_file
 from rnext.cloud import model_manifest, v6_worker
@@ -368,6 +368,37 @@ def test_stem_commit_reauthorizes_nested_edits_reopens_and_reports(tmp_path, mon
     assert 'stems_artifact_id' not in html and str(tmp_path) not in html
 
 
+def test_apollo_unflagged_lossless_requires_explicit_override_and_closed_input(tmp_path, offline):
+    a = Album(tmp_path)
+    assert not a.call('analyze_track')['transcode_screen']['flagged']
+    refused('UNSUPPORTED_EDIT', a.call, 'apollo_rescue')
+    refused('INVALID_ARGUMENT', a.call, 'apollo_rescue', allow_lossy_override=True, output_name='extra.flac')
+    assert not offline.gpu and not (a.scratch / 'previews').exists()
+
+
+def test_mp3_intake_requires_feasible_reservations_and_no_phone(tmp_path, offline, monkeypatch):
+    a = Album(tmp_path, mp3=True)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('infeasible job reached a delivery client')
+
+    monkeypatch.setattr(handlers.delivery, 'Drive', unexpected)
+    monkeypatch.setattr(handlers.delivery, 'Phone', unexpected)
+    for cap in (0, 3_999_999, 10_000_001):
+        refused('INVALID_ARGUMENT', a.init, cu_cap_micro=cap, drive=True)
+    refused('INVALID_ARGUMENT', a.init, phone=True)
+    refused('INVALID_ARGUMENT', a.init, phone_serial='device', drive=True)
+    (a.source / '02.mp3').write_bytes(a.file.read_bytes())
+    refused('INVALID_ARGUMENT', a.init, cu_cap_micro=7_999_999, drive=True)
+    assert len(a.init(cu_cap_micro=8_000_000)['tracks']) == 2
+    (a.source / '03.mp3').write_bytes(a.file.read_bytes())
+    refused('INVALID_ARGUMENT', a.init, cu_cap_micro=10_000_000, drive=True)
+    with ToolState(a.work) as state:
+        assert state.db.execute('SELECT count(*) FROM tool_jobs').fetchone() == (2,)
+        assert state.db.execute('SELECT count(*) FROM ledger').fetchone() == (0,)
+    assert not offline.gpu and not offline.posts and not a.dest.exists()
+
+
 def test_mp3_only_sealed_reference_and_strict_companion_release(tmp_path, offline):
     a = Album(tmp_path, mp3=True)
     refused('NO_TRACKS', a.init, allow_lossy_input=False)
@@ -459,6 +490,105 @@ def test_recomputed_apollo_digests_do_not_replace_tag_or_sidecar_checks(tmp_path
     monkeypatch.setattr(anti_hallucination, 'anti_hallucination', lambda *args, **kw: {'passed': False})
     refused('HALLUCINATION_GATE_FAILED', a.commit, apollo_candidate_id=key)
     assert not a.dest.exists()
+
+
+@pytest.mark.parametrize('mp3,primary,secondary', [(True, 'pass', 'flag'), (False, 'pass', 'unsure'),
+                                                  (True, 'flag', 'pass'), (False, 'unsure', 'pass')])
+def test_apollo_companion_respects_recorded_veto(tmp_path, offline, mp3, primary, secondary):
+    a = Album(tmp_path, mp3=mp3, second_critic=critic.SECOND_MODEL)
+    companion = a.call('apollo_rescue', allow_lossy_override=not mp3)
+    plan = {'apollo_candidate_id': companion['candidate_id']}
+    if not mp3:
+        plan['recipe_candidate_id'] = 'identity'
+    _quota()
+    offline.astra, offline.gemini = primary, secondary
+    verdict = a.listen(companion)
+    assert not verdict['accepted'] and verdict['second_critic']['verdict'] == secondary
+    refused('SAFETY_RAIL_FAILED', a.commit, **plan)
+    assert not a.dest.exists() and offline.posts == [critic.RESPONSES, critic.GEMINI_ENDPOINT]
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_later_gemini_veto_blocks_identical_sha_alias(tmp_path, offline, monkeypatch, interrupted):
+    a = Album(tmp_path, second_critic=critic.SECOND_MODEL)
+    first, duplicate = a.dc(), a.dc()
+    assert first['candidate_id'] != duplicate['candidate_id'] and first['sha256'] == duplicate['sha256']
+    _quota(active=True)
+    initial = a.listen(first)
+    assert initial['accepted'] and initial['second_critic']['status'] == 'skipped_quota_shield'
+    with ToolState(a.work) as state:
+        job = state.load(a.job)
+        assert state.full_verdict(job, '001', first['candidate_id'])
+        assert state.full_verdict(job, '001', duplicate['candidate_id']) is None
+    _quota()
+    offline.gemini = 'flag'
+    if interrupted:
+        def interrupt(*args):
+            raise InterruptedError('after provider settlement, before verdict storage')
+
+        with monkeypatch.context() as m:
+            m.setattr(ToolState, 'save_verdict', interrupt)
+            with pytest.raises(InterruptedError):
+                a.listen(duplicate)
+    else:
+        assert a.listen(duplicate)['second_critic']['verdict'] == 'flag'
+    assert offline.posts == [critic.RESPONSES, critic.GEMINI_ENDPOINT]
+    with ToolState(a.work) as state:
+        assert state.full_verdict(job, '001', first['candidate_id']) is None
+    refused('AUDIO_QA_REQUIRED', a.commit, recipe_candidate_id=first['candidate_id'])
+    assert not a.dest.exists()
+    # A negative result cannot leak to a different SHA from the same source.
+    _quota(active=True)
+    other = a.call('render_candidate', scope='full', steps=[dict(tool='identity', params={})])
+    assert other['sha256'] != first['sha256'] and a.listen(other)['accepted']
+    with ToolState(a.work) as state:
+        assert state.full_verdict(job, '001', other['candidate_id'])
+
+
+def test_recorded_three_way_veto_follows_only_the_judged_candidate(tmp_path):
+    a = Album(tmp_path)
+    first = a.dc()
+    other = a.call('render_candidate', scope='full', steps=[dict(tool='identity', params={})])
+    assert a.listen(first)['accepted'] and a.listen(other)['accepted']
+    # Stored judgments may be ordered C/B, independently of the comparison order.
+    decision = dict(status='native', model=critic.MODEL, request_sha256='d' * 64, accepted=True, winner='B',
+                    candidates=[dict(id='C', verdict='flag', defects=['clicks'], evidence='Click at 1s'),
+                                dict(id='B', verdict='pass', defects=[], evidence='Clean at 1s')])
+    with ToolState(a.work) as state:
+        job = state.load(a.job)
+        state.save_verdict(job, [first, other], dict(start_sample=0, end_sample=SR), decision)
+        assert state.full_verdict(job, '001', first['candidate_id'])
+        assert state.full_verdict(job, '001', other['candidate_id']) is None
+
+
+def test_iso_z_quota_and_shield_with_python310_parser(monkeypatch):
+    now = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
+    critic.SHIELD_PATH.write_text('2026-12-21T11:59:59Z\n')
+    critic.QUOTA_PATH.write_text(canonical(dict(remaining_pct=15, updated_utc='2026-12-21T11:00:00Z')))
+
+    def parse(text):
+        if text.endswith('Z'):
+            raise ValueError('unsupported UTC suffix on Python 3.10')
+        return datetime.fromisoformat(text)
+
+    monkeypatch.setattr(critic, 'datetime', SimpleNamespace(fromisoformat=parse))
+    assert critic.gemini_available(now=now)
+    critic.SHIELD_PATH.write_text('2026-12-21T12:00:01Z')
+    assert not critic.gemini_available(now=now)
+
+
+def test_second_critic_verdict_only_html(tmp_path):
+    a = Album(tmp_path)
+    trial = a.dc()
+    assert a.listen(trial)['accepted']
+    result = a.commit(recipe_candidate_id=trial['candidate_id'], publish=False)
+    doc = json.loads(Path(result['report_json']).read_text())
+    target = Path(result['report']).with_name('verdict-only.html')
+    for second in ({'verdict': 'pass'}, {'model': critic.SECOND_MODEL, 'verdict': 'pass'}):
+        doc['tracks'][0]['second_critic'] = second
+        report.html_report(doc, target)
+        html = target.read_text()
+        assert 'data-check="second_critic"' in html and ' · pass</span>' in html
 
 
 def test_quota_and_shield_skips_are_separate_from_native_evidence(tmp_path, offline, monkeypatch):
