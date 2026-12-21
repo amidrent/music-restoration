@@ -14,7 +14,7 @@ Live runs query metadata services, send matched audio excerpts for paid Audio-QA
 
 ## Results
 
-![Declipping median delta-SDR across 30 hard-clipped recordings and verified v5.1 dynamics gates](docs/assets/v5-restoration-results.svg)
+![Declipping median delta-SDR across 30 cases from 10 hard-clipped public recordings and verified v5.1 dynamics gates](docs/assets/v5-restoration-results.svg)
 
 All declipping comparisons use scalar-aligned decoded FLACs on 10 public 44.1 kHz mono recordings with artificial hard clipping at 7, 15, and 20 dB input SDR (`n = 30`; 21 holdout cases). Summary JSONs live in [battle-summary.json](docs/validation/v5/battle-summary.json) and [mixed-summary.json](docs/validation/v5/mixed-summary.json); per-case CSV tables live in [battle-cases.csv](docs/validation/v5/battle-cases.csv) and [mixed-cases.csv](docs/validation/v5/mixed-cases.csv).
 
