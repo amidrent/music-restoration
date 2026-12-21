@@ -128,7 +128,8 @@ def check_profile(case, t):
             or t['transcode_screen']['flagged'] != (case.kind == 'lossy')):
         raise ValueError(f'fixture diagnosis mismatch: {case}, {clip}, {dynamics}, {t["transcode_screen"]}')
     if case.kind == 'dense_clean' and not (dynamics['dr14'] < 7 and dynamics['crest_db'] < 10.5
-                                           and dynamics['lufs'] > -14 and dynamics['near_ceiling_density'] < .005):
+                                           and dynamics['lufs'] > -14
+                                           and dynamics['near_ceiling_density'] < diagnosis.LIMITED_CEILING_DENSITY):
         raise ValueError(f'insufficiently dense control: {case}, {dynamics}')
 
 

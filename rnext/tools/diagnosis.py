@@ -20,21 +20,64 @@ def _energy(x: np.ndarray, sr: int) -> np.ndarray:
     return power.sum(axis=1) / (x.shape[1] * np.minimum(hop, len(x) - starts))
 
 
+LIMITED_DR14_MAX = 7.0
+LIMITED_CREST_DB_MAX = 10.5
+LIMITED_CEILING_DENSITY = 0.005
+LIMITED_HOT_CEILING_DENSITY = 0.0015
+LIMITED_HOT_TP_DBFS_MIN = -1.0
+
+
+def _active_windows(x: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return 100 ms energy, frame starts, channel-sample sizes, and active mask."""
+    hop = round(.1 * sr)
+    starts = np.arange(0, len(x), hop)
+    sizes = np.minimum(hop, len(x) - starts) * x.shape[1]
+    energy = _energy(x, sr)
+    rms = np.sqrt(energy)
+    active = rms >= np.percentile(rms, 95) * 10**(-9.0/20)
+    return energy, starts, sizes, active
+
+
 def near_ceiling_density(x: np.ndarray, sr: int) -> float:
-    """Count active near-peak channel samples, but normalize by *all* channel samples."""
+    """Fraction of active loud-window channel samples within 0.5 dB of peak."""
     peak = max(abs(float(x.min())), abs(float(x.max())))
     if not peak:
         return 0.
-    rms = np.sqrt(_energy(x, sr))
-    active = rms >= np.percentile(rms, 95) * 10**(-9.0/20)
+    _, starts, sizes, active = _active_windows(x, sr)
+    denom = int(sizes[active].sum())
+    if not denom:
+        return 0.
     near = np.abs(x, dtype=np.float64) >= peak * 10**(-.5/20)
-    counts = np.add.reduceat(near, np.arange(0, len(x), round(.1 * sr)), axis=0)
-    return int(counts[active].sum()) / x.size
+    counts = np.add.reduceat(near, starts, axis=0)
+    return int(counts[active].sum()) / denom
 
 
-def limited_evidence(dr14: float | None, crest_db: float, near_ceiling_density: float) -> bool:
-    """The v5 expansion gate. Low dynamic range by itself is not a diagnosis."""
-    return bool(dr14 is not None and dr14 < 7.0 and crest_db < 10.5 and near_ceiling_density >= .005)
+def active_crest_db(x: np.ndarray, sr: int) -> float:
+    """Peak-to-RMS ratio (dB) over active loud 100 ms windows, avoiding intro dilution."""
+    peak = max(abs(float(x.min())), abs(float(x.max())))
+    if not peak:
+        return 0.
+    energy, _, _, active = _active_windows(x, sr)
+    if not active.any():
+        return 0.
+    rms = float(np.sqrt(energy[active].mean()))
+    return float(20 * np.log10(peak / rms)) if rms > 0 else 0.
+
+
+def limited_evidence(dr14: float | None, crest_db: float, near_ceiling_density: float,
+                     tp_dbfs: float | None = None) -> bool:
+    """The v5.1 expansion gate calibrated on active loud windows.
+
+    Low DR alone is never a diagnosis. Require DR14 < 7.0 and active crest < 10.5 dB,
+    plus either heavy ceiling saturation (>= 0.005 at any level) or a hot master
+    reaching >= -1.0 dBTP with sustained active ceiling density (>= 0.0015).
+    """
+    if dr14 is None or dr14 >= LIMITED_DR14_MAX or crest_db >= LIMITED_CREST_DB_MAX:
+        return False
+    if near_ceiling_density >= LIMITED_CEILING_DENSITY:
+        return True
+    return bool(tp_dbfs is not None and tp_dbfs >= LIMITED_HOT_TP_DBFS_MIN
+                and near_ceiling_density >= LIMITED_HOT_CEILING_DENSITY)
 
 
 def pumping_p95_db(x: np.ndarray, y: np.ndarray, sr: int) -> float:
@@ -97,8 +140,10 @@ def diagnose(x: np.ndarray, sr: int, bits: int) -> dict:
     dc = quality.persistent_dc(x, sr)
     has_dc = any(abs(v) > 0.0 for v in dc)
     dr14, crest = _dynamics(x, sr)
+    act_crest = active_crest_db(x, sr)
     density = near_ceiling_density(x, sr)
-    limited = limited_evidence(dr14, crest, density)
+    tp = peak_dbfs(x, sr)
+    limited = limited_evidence(dr14, act_crest, density, tp_dbfs=tp)
     return {
         'transcode_screen': {'flagged': screen['suspect'], 'cutoff_hz': screen.get('edge_hz'),
                              'image_detected': screen.get('reason') == 'resampling_image',
@@ -106,8 +151,8 @@ def diagnose(x: np.ndarray, sr: int, bits: int) -> dict:
         'clip_diagnosis': {'raw_masked': raw, 'supported_masked': supported,
                            'ambiguous_samples': raw - supported, 'hard_clip_evidence': supported > 0,
                            'dc': dc, 'has_persistent_dc': has_dc},
-        'dynamics': {'dr14': dr14, 'crest_db': crest, 'lufs': integrated_lufs(x, sr),
-                     'tp_dbfs': peak_dbfs(x, sr), 'near_ceiling_density': density, 'limited_evidence': limited},
+        'dynamics': {'dr14': dr14, 'crest_db': crest, 'active_crest_db': act_crest, 'lufs': integrated_lufs(x, sr),
+                     'tp_dbfs': tp, 'near_ceiling_density': density, 'limited_evidence': limited},
         'stereo': {'lr_corr': quality.correlation(x), 'side_ratio': _side_ratio(x)},
         'recommended_excerpts': {'climax_30s': _recommended(x, sr, 30),
                                  'worst_clip_15s': _recommended(mask, sr, 15)},

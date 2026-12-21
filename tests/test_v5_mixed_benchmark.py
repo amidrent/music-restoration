@@ -27,6 +27,19 @@ def test_limiter_and_clipper_are_independent(case):
     d = diagnosis.diagnose(x, mixed.SR, 24)
     assert d['dynamics']['limited_evidence'] and not d['v5_preserve']
     assert d['clip_diagnosis']['hard_clip_evidence'] == (case.kind == 'composite')
+
+
+def test_active_windows_survive_quiet_intro_outro_padding():
+    case = next(c for c in mixed.CASES if c.kind == 'brickwall')
+    x = np.rint(mixed.fixture(case) / quality.LSB) * quality.LSB
+    # 12 s quiet padding on both sides simulates a rock track's intro/outro.
+    pad = np.zeros((12 * mixed.SR, 2), dtype=x.dtype)
+    padded = np.vstack([pad, x, pad])
+    d_base = diagnosis.diagnose(x, mixed.SR, 24)
+    d_pad = diagnosis.diagnose(padded, mixed.SR, 24)
+    assert d_base['dynamics']['limited_evidence'] and d_pad['dynamics']['limited_evidence']
+    assert d_pad['dynamics']['crest_db'] > d_base['dynamics']['crest_db'] + 4.0
+    assert d_pad['dynamics']['active_crest_db'] == pytest.approx(d_base['dynamics']['active_crest_db'], abs=0.05)
     if case.kind == 'brickwall':
         y = mr_dsp.transient_expand(x, x, mixed.SR, strength=mixed.STRENGTH)
         metrics = diagnosis.metrics(x, y, mixed.SR)

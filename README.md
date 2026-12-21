@@ -1,115 +1,118 @@
-# Music Restoration v5
+# Music Restoration v5.1
 
-Music Restoration prepares authorized lossless albums for listening by diagnosing clipping and DC bias, applying measured repairs without altering clean recordings, checking candidates with local meters and native Audio-QA, and delivering verified releases with blind ABX reports. **v5** wraps those validated v4 safety gates in agentic DSP tools: **Rust/PyO3** hot kernels (`20–24×` faster than Python on real stereo music), **`mr tools` JSON CLI + stdlib MCP stdio**, and comparative **2-way/3-way native Audio-QA**. Keep `mr add-album --auto` for the deterministic baseline.
+Music Restoration repairs diagnosed defects in authorized lossless albums without altering clean recordings. It pairs a **Rust/PyO3** DSP core (`20–24×` faster than the Python reference on real stereo music) with a sealed tool API (`mr tools` JSON CLI and `mr tools-mcp` stdio server), comparative **2-way / 3-way native Audio-QA**, verified lossless output, and blind ABX reports. `mr add-album --auto` stays available as the deterministic baseline.
 
 ```bash
-mr add-album "Artist - Album"          # v5 Rust backend (default)
+mr add-album "Artist - Album"          # v5.1 Rust backend (default)
 mr add-album "Artist - Album" --auto   # deterministic regression baseline
 mr tools-mcp --work-dir ./state        # agentic MCP stdio server (1 MiB bounded frames)
 ```
 
-This command uses configured intake and can send audio excerpts for paid review and publish to private Drive. [Start offline](#start-offline) to keep everything local.
+Live runs query metadata services, send matched audio excerpts for paid Audio-QA (capped at `$2.00` per job), and publish to private Google Drive. Use `--offline` to keep everything local.
 
-![Source selection, DSP repair, local checks and native Audio-QA, a resumable veto gate, blind ABX report and verified release](docs/assets/restoration-v4-pipeline.svg)
+![Music Restoration v5.1 three-layer architecture: Rust/PyO3 core, agentic DSP tools and Audio-QA, validated safety rails and delivery](docs/assets/restoration-v5-pipeline.svg)
 
-## What v5 changed
+## Results
 
-- **`28/30` wins vs SS-PEW** on the public declipping corpus (`v5-rust`, median **+19.994 dB** all 30 / **+17.789 dB** holdout, vs v4 `25/30`, `19.364` / `17.287 dB`), with **`10/10` clean controls bit-exact**.
-- **`23.6×` (30 s) / `20.0×` (180 s) speedup** via `crates/mr-dsp` (Rust/PyO3) with byte-exact PCM SHA-256 parity against Python.
-- **4 composable DSP tools + isolated Colab plugin:** `declip`, `de_dc`, `transient_expand` (stereo-linked `tanh`-capped; mixed suite minimum deltas: `DR14 +2.090 dB` [`2.089684 dB`], `crest +2.173 dB` [`2.173349 dB`], `0` FP on dense-clean controls), and `hf_preview` (additive, separate tagged companion files with `MR_SYNTHESIZED_HF=1`).
-- **Live E2E pilots (2026-12-20):** `7/7` MD5-verified files published on private Google Drive (`Red Line Chemistry - Tug of War (v5)`, `processed: 0`), plus `3` live `gpt-6.3-astra` Audio-QA calls across synthetic damaged Pilot B (local `8/8` + blind ABX) and real rock Pilot C (`$0.0307` estimated, `0 CU`, `ADB: skipped_no_device`). See [docs/MR_V5_CUTOVER.md](docs/MR_V5_CUTOVER.md), [v5 battle summary](docs/validation/v5/battle-summary.json), [v5 mixed summary](docs/validation/v5/mixed-summary.json), and [v5 live receipt](docs/validation/v5/v5-live.json) for full disclosures including the split UDN-2 status.
+![Declipping median delta-SDR across 30 hard-clipped recordings and verified v5.1 dynamics gates](docs/assets/v5-restoration-results.svg)
 
-## Earlier v4 baseline
+All declipping comparisons use scalar-aligned decoded FLACs on 10 public 44.1 kHz mono recordings with artificial hard clipping at 7, 15, and 20 dB input SDR (`n = 30`; 21 holdout cases). Full tables live in [battle-summary.json](docs/validation/v5/battle-summary.json) and [mixed-summary.json](docs/validation/v5/mixed-summary.json).
 
-**+9.7 dB over the previous baseline** on seven clipped recordings at 15 dB input SDR. **10/10 clean controls** kept every decoded sample, with zero repairs and zero album gain. Tags and container bytes can change.
+| Arm | Clean controls | ΔSDR (all 30) | ΔSDR (21 holdout) | Baseline | A-SPADE | SS-PEW | Notes |
+|---|---|---:|---:|---:|---:|---:|---|
+| `v4-factory` (Python) | `10/10` bit-exact | `19.364 dB` | `17.287 dB` | `30/30` | `30/30` | `25/30` | deterministic baseline |
+| `v5-agent-proxy` (non-LLM) | `10/10` bit-exact | `19.824 dB` | `17.287 dB` | `30/30` | `30/30` | `26/30` | STFT L1/L2 heuristic; `rounded_floor_passed: false` |
+| **`v5-rust` (`v5_tuned`)** | **`10/10` bit-exact** | **`19.994 dB`** | **`17.789 dB`** | **`30/30`** | **`30/30`** | **`28/30`** | default fast backend |
 
-The table shows median improvement in waveform signal-to-distortion ratio (SDR) over the clipped input, in dB. Higher values mean closer agreement with the clean reference after level alignment. The headline is the difference between two medians, 22.479 − 12.752 = 9.727 dB.
+- **Rust/PyO3 speedup (44.1 kHz stereo music, 400 iterations):** `30 s` `249.54 s → 10.55 s` (`23.6×`); `180 s` `1631.27 s → 81.61 s` (`20.0×`), with byte-exact output PCM SHA-256 parity against Python.
+- **Mixed loudness-war stereo suite:** minimum `DR14` delta `+2.090 dB` (`2.089684 dB`), minimum `crest` delta `+2.173 dB` (`2.173349 dB`), `2/2` dense-clean controls bit-exact (`0` false-positive edits), max `|corr_delta| = 0.0033`, max spectral anchor drift `0.174 dB`, max `pumping_p95 = 0.461 dB`, `0` new edge clicks, max `TP = -2.575 dBTP`.
+- **Live real-album E2E (`v5.1`, closes `UDN-2`):** *Thousand Foot Krutch — The End Is Where We Begin* (15 lossless CD FLACs, genuine `transcode_screen=false` on all 15) — `12/15` tracks restored (`3` preserved as uniform-trimmed `identity`), `12/12` full-track 2-way `gpt-6.3-astra` `pass` verdicts (`0` defects, `0` vetoes), `max_tp_dbtp = -1.046 dBTP`, `arc_drift_lu = 0.031 LU`, `0` new edge clicks, `14/15` synced lyrics, **`$0.222` estimated spend** (`$1.551` reserved within `$2.00` cap, `0 CU`, `ADB: skipped_no_device`). On *Courtesy Call* (`009`): `DR14 5.15 → 6.11 (+0.95 dB)`, `crest 9.67 → 10.62 (+0.95 dB)`, `TP +1.34 → -1.06 dBTP`. Receipt: [v51-tfk-live.json](docs/validation/v5/v51-tfk-live.json).
+- **Perceptual metrics caveat:** no verified open-source PEAQ or ViSQOL binary is installed on the build host. `battle-summary.json` records `PEAQ: {"available": false, "fabricated": false}` alongside multi-scale spectral convergence, 50 ms envelope error, first-difference error, Log-Spectral Distance (LSD), 30-band RMS gap, and FFmpeg EBU R128.
+- **Honest proxy note:** `v5-agent-proxy` picks candidates by minimum normalized STFT `L1/L2` sparsity from candidate `y` alone, so it picked `v4_default` on 22/30 tracks (`26/30` vs SS-PEW). Its holdout median (`17.286999 dB`) beats exact unrounded `v4-factory` (`17.286821 dB`) and misses the rounded `17.287` display constant by `9.0e-7 dB`.
 
-| Offline reconstruction | Cases | Baseline `cd2233b` | A-SPADE | SS-PEW | v4 decoded FLAC |
-|---|---:|---:|---:|---:|---:|
-| Historical holdout at 15 dB | 7 | 12.752 | 21.367 | 21.318 | **22.479** |
-| Holdout at 7, 15 and 20 dB | 21 | 11.208 | 15.744 | 17.056 | **17.287** |
-| Full corpus at all three levels | 30 | 11.980 | 17.977 | 19.169 | **19.364** |
+## What changes in the audio — and what cannot
 
-These overlapping groups come from ten public 44.1 kHz mono recordings with artificial hard clipping. Seven have been used repeatedly as a holdout. The default CPU pipeline beat the baseline and A-SPADE on 30/30 damaged cases and SS-PEW on 25/30. Delivery used **mock listening**. These tests measure reconstruction accuracy. They cannot establish listener preference or predict results on soft limiting or codec damage.
+Each tool runs only when a measurement supports it. Clean tracks pass through bit-exact (`10/10` battle controls, `2/2` dense-clean controls).
 
-[Benchmark protocol and comparisons](docs/MR_V4_CUTOVER.md#reconstruction) · [Per-track results](docs/validation/v4-album-cases.csv) · [Clean controls and delivery checks](docs/validation/v4-albums.json)
+| Tool | Trigger | What it actually repairs on CD / lossless FLAC | Physical limit |
+|---|---|---|---|
+| `de_dc` | Persistent DC offset | Removes constant bias (or ultra-low subsonic drift) that wastes headroom and causes edit pops. | Does not alter tone or dynamics. |
+| `declip` | Supported flat-top plateaus | Reconstructs clipped peaks at three STFT resolutions while holding reliable unclipped samples fixed. Reduces harsh odd-harmonic crackle. | Cannot recover arbitrary detail erased across long saturated walls where surrounding context is also distorted. |
+| `transient_expand` | `DR14 < 7.0`, active `crest < 10.5 dB`, and either active ceiling density `>= 0.005` or hot master (`TP >= -1.0 dBTP` with density `>= 0.0015`) | Lifts coincident drum/attack transients with a stereo-linked `tanh`-capped envelope anchored within `0.8 dB` of source tonal balance. Gives brickwall-limited rock more punch and headroom. | Cannot un-mix compressed guitars, undo parallel studio bus distortion, or separate masked vocals from cymbals. |
+| `hf_preview` | Suspected steep lossy cutoff | Writes a **separate tagged companion file** (`previews/`, `MR_SYNTHESIZED_HF=1`) adding synthesized high-frequency air while leaving the master untouched. | Synthesized upper harmonics are guesses, not recovered studio information. Never replaces the lossless master. |
+
+**What this tool cannot fix:**
+- **128 kbps MP3 / low-bitrate lossy codecs:** pre-echo, smeared stereo imaging, and discarded bands cannot be inverted mathematically. The screener quarantines suspected transcodes rather than pretending to restore them.
+- **Muddy or poorly balanced mixes:** declipping and transient expansion preserve the original 30-band tonal balance (`<= 0.8 dB` drift). They do not re-EQ, de-reverb, or stem-remix a finished track.
+- **Zero-touch rule:** low dynamic range by itself never triggers processing. In `v5.1`, active-window measurement prevents quiet intros and outros from masking a hot rock master, while clean dynamic recordings stay untouched.
 
 ## Start offline
 
-From the checkout on a POSIX system with Python 3.10+, stable Rust (including Cargo), FFmpeg and ffprobe, install the CLI and check dependencies. See [setup](docs/setup.md) for system packages and optional skills.
+Requirements: Python 3.10+, stable Rust (Cargo), FFmpeg, and ffprobe.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[dev]'  # includes maturin
+python -m pip install -e '.[dev]'   # includes maturin
 (cd crates/mr-dsp && maturin develop --release)
 mr doctor --offline
 ```
 
-Put an authorized lossless edition in `input` and choose a fresh output directory outside the source. Repeat `--source` to compare editions.
+Put an authorized lossless release in `input` and choose a fresh output directory outside the source:
 
 ```bash
 mr add-album "Artist - Album" --source ./input --offline --out ./release
 ```
 
-`add-album` defaults to `--backend rust` and fails if `mr_dsp` is missing. `--backend python` selects the v4 reference without Rust. Both use `v4_default` unless you opt into `--auto` with Rust for `v5_tuned`.
+`add-album` defaults to `--backend rust` and fails closed if `mr_dsp` is missing. `--backend python` selects the reference implementation without Rust.
 
-Run `PYTHONPATH=. python crates/mr-dsp/bench.py` for three warm 400-iteration trials on a 30 s excerpt and the full 180 s 44.1 kHz stereo fixture. The default signal is the repository’s synthetic music with clipped attacks. Add `--signal chords` to stress continuous overload: fewer unchanged windows can be reused.
+## Agentic loop (`mr tools` / `mr tools-mcp`)
 
-Offline mode uses local processing and a mock critic. It skips network and device access. To try the report without supplying music, generate a stereo demo instead.
+The sealed tool workflow keeps source paths read-only, pins every candidate by SHA-256, and prevents unreviewed audio from shipping:
 
-```bash
-python -m research.v4_listening_demo --out out/stereo-studies
+```text
+init_job → analyze_album → extract_excerpt → render_candidate → compare_candidates → commit_album
 ```
 
-## How an album moves through the core pipeline (shared with v4)
+- **Local safety rails before commit:** diagnosis-gated edits (`v5_preserve` tracks remain `identity`), stereo correlation (`±0.02`), ITD/ILD/L-R consistency, `<= 0.8 dB` spectral anchor drift, `pumping_p95 <= 2.0 dB`, gapless seam click checks, and `<= -1.0 dBTP` true-peak ceiling.
+- **Fail-closed Audio-QA:** every non-identity track requires a full-track 2-way `pass` verdict bound to the exact source and candidate SHA-256 before tagging. A `flag` or `unsure` retains the original. Provider errors or budget exhaustion stop publication until explicit resume.
+- **Mixed-album headroom:** reviewed masters are never mutated after QA. With explicit `allow_clean_trim: true`, unreviewed `identity` tracks exceeding `-1.0 dBTP` receive one uniform attenuation so the entire release clears the ceiling without shifting reviewed tracks.
+- **Isolated Colab plugin:** GPU/neural candidates live behind `rnext/plugins/colab.py` and stay disabled (`0 CU`) unless explicitly enabled with `--enable-colab`.
 
-1. **Select a source.** The [album controller](rnext/album/pipeline.py) weighs provenance, clipping and usable dynamic range. It accepts mono or stereo integer lossless audio up to 24 bits at a common sample rate. Spectral screening can misclassify band-limited music.
-2. **Repair only diagnosed defects.** Clipping plateaus or persistent DC bias can trigger an edit. Low dynamic range alone cannot. The [CPU declipper](rnext/dsp/mastering.py) estimates damaged peaks at three time-frequency resolutions while holding reliable samples fixed during reconstruction.
-3. **Check the candidate.** [Local checks](rnext/album/quality.py) test level, spikes and stereo correlation. The [native Audio-QA critic](rnext/album/critic.py) compares level-matched source and candidate excerpts where the change is strongest. A `flag` or `unsure` vetoes the edit and retains the source.
-4. **Verify delivery.** After vetoes, v4 recalculates shared headroom, checks track joins and decodes the tagged FLACs. If preserving protected samples conflicts with the −1 dBTP ceiling, delivery stops. Only `--allow-clean-trim` authorizes shared attenuation of protected tracks.
-5. **Publish and listen.** The release includes `report.json` with per-track decisions and `report.html` with spectra and listening comparisons. Each destination is verified separately. Blind scoring is optional.
+## Live runs and blind ABX
 
-## Live Audio-QA and recovery
-
-For a configured inbox or private Drive intake, run `mr doctor` before the first live job. Preflight checks access without spending and cannot confirm available credit.
+Check local tools, API key readability, and Drive access without spending credit:
 
 ```bash
 mr doctor
-mr add-album "Artist - Album"
-mr status
-mr resume JOB
 ```
 
-By default, restoration runs on CPU. Live jobs can query metadata services, upload matched audio pairs for review and publish locally and to private Drive. `--no-drive` skips Drive only. `--qa-budget-usd USD` lowers the **$2 per-job maximum**. A zero cap blocks required listening. Use `--offline` for a mock run.
-
-**Live QA fails closed.** A provider error, invalid response or insufficient budget stops publication before tagging. Keep the sources and private [checkpoint state](rnext/album/store.py). Replace `JOB` with the ID from `mr status`, or omit it to resume the latest job. Reuse the same `--work-dir` if specified.
-
-Resume verifies completed work and reuses verdicts, including vetoes. Only explicit resume retries a failed request against the original cap. Repeating `add-album` reuses the failure. Resume cannot replenish an exhausted budget or resend a request whose outcome is unknown after a crash.
-
-**Live evidence, 2026-12-12.** In [three recorded comparisons](docs/validation/v4-live.json), `gpt-6.3-astra` passed the unchanged and reconstructed pairs and flagged the injected metallic tone as `metallic_sheen`. Each pair used 15-second stereo excerpts from generated controls. The public corpus benchmark ran separately. Live Drive writes and physical phone delivery were outside this validation.
-
-## Score a blind comparison
-
-Open the receipt’s `blind_report` link for a repaired release. Compare A and B, identify which matches X, then record preference separately. Choose **Save answers** and score the downloaded JSON with the original private job state.
+Every repaired release writes `report.html` (spectra, recipe trace, rejected trials, and listening comparisons) and `report.json`. Open `blind_report` to score A/B/X identification separately from listener preference, then verify locally against the private job state:
 
 ```bash
-mr score-abx FILE
-# For the generated demo
-mr score-abx FILE --work-dir out/stereo-studies/state
+mr score-abx answers.json --work-dir ./state
 ```
 
-Replace `FILE` with the ballot filename. The scorer checks the private key and X checksums, then reports identification accuracy and preference counts separately. Keep the state directory private. Validation used scripted answers. No human listening study is claimed.
+Keep `abx-key.json` private.
 
-[Preview the blind ballot](docs/validation/v4-blind.png) · [Preview the mastering report](docs/validation/v4-report.png)
+## Validation receipts
 
-## Reproduce and explore
+- [docs/MR_V5_CUTOVER.md](docs/MR_V5_CUTOVER.md) — v5 cutover notes and commit ledger
+- [docs/specs/v5-agentic-dsp.md](docs/specs/v5-agentic-dsp.md) — frozen v5 architecture specification
+- [docs/validation/v5/battle-summary.json](docs/validation/v5/battle-summary.json) · [battle-cases.csv](docs/validation/v5/battle-cases.csv)
+- [docs/validation/v5/mixed-summary.json](docs/validation/v5/mixed-summary.json) · [mixed-cases.csv](docs/validation/v5/mixed-cases.csv)
+- [docs/validation/v5/v5-live.json](docs/validation/v5/v5-live.json) — v5 live E2E receipt (`0 CU`, `ADB: skipped_no_device`)
+- [docs/validation/v5/v51-tfk-live.json](docs/validation/v5/v51-tfk-live.json) — v5.1 real 15-track album E2E receipt (`12/15` repaired, `0 CU`, `ADB: skipped_no_device`)
 
-Run `python -m pytest -q` for the offline suite. The [reproduction guide](docs/MR_V4_CUTOVER.md#reproduce-offline) covers downloading the public corpus once, rendering comparisons and testing recovery.
+## Reproduce
 
-- [Album skill](skills/add-album/SKILL.md) and [skill directory](skills/) for intake, metadata and delivery options
-- [Manual tuning and multi-master comparisons](skills/release-restore/references/tuning-playbook.md) for the v3 workflow
-- [Evaluation guide](docs/evaluation.md) and [legacy runner isolation](docs/validation/e9-legacy-isolation-report.md) for earlier experiments
+```bash
+cargo test --manifest-path crates/mr-dsp/Cargo.toml --release --quiet
+python -m pytest -q
+python -m research.v5_mixed_benchmark
+python -m research.v5_battle_benchmark --manifest data/declipping/benchmark-manifest.json --out out/v5-battle
+```
 
-Code and skills are [MIT licensed](LICENSE). Referenced research code and audio retain their own licenses.
+## License & scope
+
+This repository contains zero copyrighted audio. Only process recordings you are authorized to restore and store privately.

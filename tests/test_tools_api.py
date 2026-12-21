@@ -161,23 +161,34 @@ def test_reject_changed_audio_and_linked_database(tmp_path):
     assert not (tmp_path / 'absent').exists()
 
 
-def test_limited_evidence_exact_boundaries_and_global_denominator():
+def test_limited_evidence_exact_boundaries_and_active_denominator():
     limited = diagnosis.limited_evidence
-    assert limited(6.999999, 10.499999, .005)
-    assert not any([limited(None, 9, 1.), limited(7., 9., .005), limited(6., 10.5, .005),
-                    limited(6., 9., np.nextafter(.005, 0.))])
-    # Only one channel reaches the global peak. The last frame contains a lone
-    # full-height sample but is too quiet. Include the exact -0.5 dB boundary.
+    thresh = diagnosis.LIMITED_CEILING_DENSITY
+    hot_thresh = diagnosis.LIMITED_HOT_CEILING_DENSITY
+    assert thresh == .005 and hot_thresh == .0015 and diagnosis.LIMITED_HOT_TP_DBFS_MIN == -1.0
+    assert limited(6.999999, 10.499999, thresh)
+    assert limited(6.999999, 10.499999, hot_thresh, tp_dbfs=-1.0)
+    assert not any([limited(None, 9, 1.), limited(7., 9., thresh), limited(6., 10.5, thresh),
+                    limited(6., 9., np.nextafter(thresh, 0.)),
+                    limited(6., 9., np.nextafter(hot_thresh, 0.), tp_dbfs=0.0),
+                    limited(6., 9., hot_thresh, tp_dbfs=np.nextafter(-1.0, -2.0))])
+    # Only one channel reaches the global peak. Quiet trailing frames (100 ms each)
+    # contain a lone full-height sample and must neither count nor dilute active density/crest.
     x = np.full((1000, 2), .5)
     x[:5, 0] = 1.
-    x[5:10, 0] = 10**(-.5/20)
-    x[10, 0] = np.nextafter(10**(-.5/20), 0.)
+    x[5:9, 0] = 10**(-.5/20)
+    x[9, 0] = np.nextafter(10**(-.5/20), 0.)
     x[900:] = 0.
     x[999, 1] = 1.
-    assert diagnosis.near_ceiling_density(x, 1000) == .005
+    assert diagnosis.near_ceiling_density(x, 1000) == 9 / 1800
+    padded = np.vstack([x, np.zeros((2000, 2))])
+    assert diagnosis.near_ceiling_density(padded, 1000) == 9 / 1800
+    assert diagnosis.active_crest_db(padded, 1000) == pytest.approx(diagnosis.active_crest_db(x, 1000))
     assert diagnosis.near_ceiling_density(np.zeros_like(x), 1000) == 0.
+    assert diagnosis.active_crest_db(np.zeros_like(x), 1000) == 0.
     silence = diagnosis.diagnose(np.zeros((4 * SR, 2)), SR, 16)
     assert silence['dynamics']['dr14'] is None and not silence['dynamics']['limited_evidence']
+    assert silence['dynamics']['active_crest_db'] == 0.
     assert silence['v5_preserve']
 
 

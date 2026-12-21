@@ -225,18 +225,20 @@ def _tag_one(item, release, total, plan, catalog, out):
     choice = item["qa"].data
     proposal = item["proposal"].path
     diagnosis = item["diagnosis"].data
+    track_plan = (plan if choice["accepted"] or "identity_gain_db" not in plan
+                  else {**plan, "gain_db": plan["identity_gain_db"]})
     if plan.get("exact_qa") and choice["accepted"]:
         # A full-track tool candidate is already a lossless, peak-controlled master.
         shutil.copyfile(item["approved"], target)
     else:
-        quality.render(source, choice, proposal, plan, target)
+        quality.render(source, choice, proposal, track_plan, target)
     disc = re.fullmatch(r"(?:cd|disc|disk)[ _.-]*(\d+)", item["origin"].parent.name, re.I)
     tags = metadata.tag(source, target, release, int(item["id"]), total,
                         diagnosis["frames"] / diagnosis["sample_rate"], catalog,
                         cue_title=item["cue_title"], cue_artist=item["cue_artist"],
                         disc=int(disc[1]) if disc else None, sidecars=item["sidecars"])
     try:
-        qc = quality.verify(source, target, diagnosis, choice, proposal, plan)
+        qc = quality.verify(source, target, diagnosis, choice, proposal, track_plan)
     except quality.SafetyError as exc:
         raise quality.SafetyError(f"track {item['id']}: {exc}") from exc
     return {**tags, "qc": qc, "filename": target.name}
@@ -480,7 +482,9 @@ def finalize_album(state, job, request, tracks, choices, plan, root, ranking, se
     comparisons = [] if tool_ledger else masters.evaluate(state, job, root, tracks)
     summary = {"schema": "mr-album/v5" if tool_ledger else "mr-album/v4", "job": job,
                "release": release.data, "ranking": ranking,
-               "album_gain_db": plan["gain_db"], "boundaries": boundaries,
+               "album_gain_db": plan["gain_db"],
+               **({"identity_gain_db": plan["identity_gain_db"]} if "identity_gain_db" in plan else {}),
+               "boundaries": boundaries,
                "new_edge_clicks": sum(b["new_click"] for b in boundaries),
                "max_tp_dbtp": max([r["qc"]["tp_dbtp"] for r in records] + [s["tp_dbtp"] for s in boundaries]),
                "arc_drift_lu": arc, "tracks": records, "gpu": gpu.data if gpu else {"status": "disabled"},

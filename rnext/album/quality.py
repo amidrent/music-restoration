@@ -133,7 +133,7 @@ def _edge_envelope(y, source, sr, left, right, *, strict=False):
             y[sl] = source[sl] + wet * (y[sl] - source[sl])
 
 
-def _limits(x, y, sr, profile, *, preserve_gain):
+def _limits(x, y, sr, profile, *, preserve_gain, spike_pcm=None):
     if x.shape != y.shape or not np.isfinite(y).all():
         return ["invalid_pcm"], {}
     corr = correlation(y)
@@ -157,11 +157,14 @@ def _limits(x, y, sr, profile, *, preserve_gain):
     if peak > profile["tp_dbfs"] + 18 and peak > -120:
         reasons.append("peak_growth")
     # Gate new isolated jumps separately from large legitimate source transients.
+    # When a reviewed master baked in headroom attenuation (output_gain_db < 0),
+    # inspect the actual delivered PCM rather than re-amplifying transient peaks past 0 dBFS.
+    check = y if spike_pcm is None else spike_pcm
     step = 0.
     excess = 0.
-    for left in range(0, len(y)-1, 524288):
+    for left in range(0, len(check)-1, 524288):
         sl = slice(left, left+524289)
-        jumps = abs(np.diff(y[sl], axis=0))
+        jumps = abs(np.diff(check[sl], axis=0))
         step = max(step, float(jumps.max()))
         excess = max(excess, float((jumps - np.maximum(.95, abs(np.diff(x[sl], axis=0)) + .05)).max()))
     if excess > 0:
@@ -383,7 +386,8 @@ def verify(path, delivered, diagnosis, decision, candidate, plan):
     gain_db = float(plan["gain_db"]) + (float(decision.get("output_gain_db", 0.)) if (exact and changed) else 0.)
     gain_scale = 10**(gain_db / 20)
     issues, metrics = _limits(source, actual / gain_scale, sr, diagnosis,
-                              preserve_gain=changed and plan.get("preserve_gain", False))
+                              preserve_gain=changed and plan.get("preserve_gain", False),
+                              spike_pcm=actual if (exact and changed and gain_db < 0) else None)
     if issues:
         raise SafetyError(f"encoded QC failed {issues}: {metrics}")
     level, before = integrated_lufs(actual, sr), diagnosis["lufs_i"]
@@ -410,9 +414,10 @@ def verify_boundaries(tracks, paths, plan):
         dst, rate = decode(path)
         qa = item.get("qa")
         qa_data = qa.data if qa is not None else {}
-        item_gain_db = float(plan["gain_db"]) + (
-            float(qa_data.get("output_gain_db", 0.)) + float(qa_data.get("repair_level_match_db", 0.))
-            if (strict and qa_data.get("accepted")) else 0.)
+        item_gain_db = (float(plan["gain_db"]) + float(qa_data.get("output_gain_db", 0.))
+                        + float(qa_data.get("repair_level_match_db", 0.))
+                        if (strict and qa_data.get("accepted"))
+                        else float(plan.get("identity_gain_db", plan["gain_db"])))
         item_gain = 10**(item_gain_db / 20)
         fmt = (rate, dst.shape[1])
         if previous:

@@ -307,6 +307,45 @@ def test_clean_peak_conflict_needs_authorization(tmp_path):
     assert result['album_gain_db'] < 0 and result['max_tp_dbtp'] <= -1
 
 
+def test_mixed_plan_allow_clean_trim_preserves_reviewed_master(tmp_path):
+    wave = np.cos(2 * np.pi * (np.arange(2 * SR) + .5) / 96)
+    damaged = np.clip(.55 * wave, -.4, .4)[:, None]
+    clean = (.45 * wave)[:, None].copy()
+    clean[1000, 0] = .96
+    root = tmp_path / 'mixed_trim'
+    root.mkdir()
+    a = Album(root, damaged, clean, allow_clean_trim=True)
+    cand = a.render('declip', track='001')
+    assert a.listen(cand)['accepted']
+    result = a.call('commit_album', plan=[_entry(cand['candidate_id'], '001'), _entry(track='002')])
+    report = json.loads((a.dest / 'report.json').read_text())
+    assert report['album_gain_db'] == 0.0 and report['identity_gain_db'] < 0
+    assert result['max_tp_dbtp'] <= -1.0
+    delivered_01 = decode(sorted(a.dest.glob('*.flac'))[0])[0]
+    reviewed_01 = decode(Path(cand['path']))[0]
+    np.testing.assert_array_equal(delivered_01, reviewed_01)
+
+
+def test_limits_checks_new_spike_on_delivered_pcm_when_trimmed():
+    rng = np.random.default_rng(7)
+    x = (.4 * rng.standard_normal((SR, 2))).clip(-.5, .5)
+    # A clean attenuated transient passes when spike_pcm is the delivered PCM,
+    # while a genuine click injected into the delivered PCM still fails new_spike.
+    y_hot = x.copy()
+    y_hot[1000, 0] = 1.6
+    y_hot[1001, 0] = -1.6
+    prof = {'lufs_i': quality.integrated_lufs(x, SR), 'tp_dbfs': quality.true_peak_dbfs(x, SR),
+            'correlation': quality.correlation(x)}
+    delivered_ok = y_hot * 0.25
+    issues_ok, _ = quality._limits(x, y_hot, SR, prof, preserve_gain=False, spike_pcm=delivered_ok)
+    assert 'new_spike' not in issues_ok
+    delivered_bad = x.copy()
+    delivered_bad[2000, 0] = 0.99
+    delivered_bad[2001, 0] = -0.99
+    issues_bad, _ = quality._limits(x, y_hot, SR, prof, preserve_gain=False, spike_pcm=delivered_bad)
+    assert 'new_spike' in issues_bad
+
+
 def test_mcp_discovery_schema_and_call(tmp_path):
     a = Album(tmp_path, _noise())
     server = Server(a.work)

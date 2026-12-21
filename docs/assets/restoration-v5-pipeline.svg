@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="410" viewBox="0 0 1120 410" role="img" aria-labelledby="title desc">
+  <title id="title">Music Restoration v5.1 three-layer architecture</title>
+  <desc id="desc">Layer 1 runs hot DSP kernels in Rust/PyO3. Layer 2 exposes diagnosis, four composable DSP tools, and comparative native Audio-QA over CLI and MCP stdio. Layer 3 enforces validated safety gates, blind ABX reporting, and verified lossless delivery.</desc>
+  <style>
+    text { font-family: "DejaVu Sans", sans-serif; }
+    .kicker { font: bold 12px "DejaVu Sans Mono", monospace; letter-spacing: 1.4px; }
+    .h { font-size: 16px; font-weight: bold; fill: #ECE8DF; }
+    .b { font-size: 12.5px; fill: #BAC5D4; }
+    .mono { font: 11.5px "DejaVu Sans Mono", monospace; fill: #959DAD; }
+    .chip { font: bold 11px "DejaVu Sans Mono", monospace; }
+  </style>
+
+  <!-- Canvas -->
+  <rect width="1120" height="410" rx="16" fill="#14161B"/>
+
+  <!-- Header bar -->
+  <text x="36" y="40" class="kicker" fill="#58C4DD">MUSIC RESTORATION v5.1 · ARCHITECTURE</text>
+  <text x="1084" y="40" text-anchor="end" class="mono">mr add-album · mr tools · mr tools-mcp</text>
+  <line x1="36" y1="54" x2="1084" y2="54" stroke="#252B36" stroke-width="1.5"/>
+
+  <!-- LAYER 1: Rust / PyO3 -->
+  <rect x="36" y="76" width="320" height="260" rx="12" fill="#1A1F28" stroke="#2D4A5C" stroke-width="1.8"/>
+  <text x="56" y="104" class="kicker" fill="#58C4DD">01 / RUST + PyO3 CORE</text>
+  <text x="56" y="128" class="h">crates/mr-dsp</text>
+  <text x="56" y="150" class="b">Hot kernels compiled natively via</text>
+  <text x="56" y="168" class="b">maturin (Python 3.10–3.12).</text>
+
+  <rect x="56" y="188" width="280" height="28" rx="6" fill="#1E3340"/>
+  <text x="68" y="206" class="chip" fill="#58C4DD">multiscale_declip</text>
+  <text x="324" y="206" text-anchor="end" class="mono">20–24× faster</text>
+
+  <rect x="56" y="224" width="280" height="28" rx="6" fill="#1E3340"/>
+  <text x="68" y="242" class="chip" fill="#58C4DD">transient_expand</text>
+  <text x="324" y="242" text-anchor="end" class="mono">stereo-linked</text>
+
+  <rect x="56" y="260" width="280" height="28" rx="6" fill="#1E3340"/>
+  <text x="68" y="278" class="chip" fill="#58C4DD">supported_peaks</text>
+  <text x="324" y="278" text-anchor="end" class="mono">sinusoid veto</text>
+
+  <rect x="56" y="296" width="280" height="28" rx="6" fill="#1E3340"/>
+  <text x="68" y="314" class="chip" fill="#58C4DD">true_peak / block_stats</text>
+  <text x="324" y="314" text-anchor="end" class="mono">4× / 8× / 16×</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M358 206 H396 M388 199 L397 206 L388 213" fill="none" stroke="#8594A9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- LAYER 2: Agentic Tools + Audio-QA -->
+  <rect x="400" y="76" width="320" height="260" rx="12" fill="#1E1C18" stroke="#5A4B2A" stroke-width="1.8"/>
+  <text x="420" y="104" class="kicker" fill="#F4C44E">02 / AGENTIC LOOP &amp; TOOLS</text>
+  <text x="420" y="128" class="h">CLI JSON &amp; MCP stdio (1 MiB)</text>
+  <text x="420" y="150" class="b">Diagnose → render excerpt/full →</text>
+  <text x="420" y="168" class="b">compare → refine (≤3×) or keep.</text>
+
+  <!-- 2x2 DSP tool grid -->
+  <rect x="420" y="188" width="134" height="44" rx="6" fill="#2A261D"/>
+  <text x="432" y="208" class="chip" fill="#F4C44E">declip</text>
+  <text x="432" y="224" class="mono">v4 / v5_tuned</text>
+
+  <rect x="566" y="188" width="134" height="44" rx="6" fill="#2A261D"/>
+  <text x="578" y="208" class="chip" fill="#F4C44E">de_dc</text>
+  <text x="578" y="224" class="mono">constant / hpf</text>
+
+  <rect x="420" y="240" width="134" height="44" rx="6" fill="#2A261D"/>
+  <text x="432" y="260" class="chip" fill="#F4C44E">transient_expand</text>
+  <text x="432" y="276" class="mono">tanh cap ≤ 0.8 dB</text>
+
+  <rect x="566" y="240" width="134" height="44" rx="6" fill="#2A261D"/>
+  <text x="578" y="260" class="chip" fill="#E69F00">hf_preview</text>
+  <text x="578" y="276" class="mono">separate tagged</text>
+
+  <rect x="420" y="294" width="280" height="30" rx="6" fill="#312A1C" stroke="#6E5A2C" stroke-width="1"/>
+  <text x="560" y="313" text-anchor="middle" class="chip" fill="#F4C44E">Comparative Audio-QA (2-way / 3-way)</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M722 206 H760 M752 199 L761 206 L752 213" fill="none" stroke="#8594A9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- LAYER 3: Safety Gates & Delivery -->
+  <rect x="764" y="76" width="320" height="260" rx="12" fill="#17201E" stroke="#2D5A4C" stroke-width="1.8"/>
+  <text x="784" y="104" class="kicker" fill="#69D19E">03 / SAFETY RAILS &amp; DELIVERY</text>
+  <text x="784" y="128" class="h">commit_album &amp; verify</text>
+  <text x="784" y="150" class="b">Fail-closed veto before tagging;</text>
+  <text x="784" y="168" class="b">no silent post-QA mutation.</text>
+
+  <rect x="784" y="188" width="280" height="28" rx="6" fill="#1D2E29"/>
+  <text x="796" y="206" class="chip" fill="#69D19E">Diagnosis gate</text>
+  <text x="1052" y="206" text-anchor="end" class="mono">active windows</text>
+
+  <rect x="784" y="224" width="280" height="28" rx="6" fill="#1D2E29"/>
+  <text x="796" y="242" class="chip" fill="#69D19E">Stereo &amp; seam rails</text>
+  <text x="1052" y="242" text-anchor="end" class="mono">ITD / ILD / L-R</text>
+
+  <rect x="784" y="260" width="280" height="28" rx="6" fill="#1D2E29"/>
+  <text x="796" y="278" class="chip" fill="#69D19E">Headroom &amp; arc</text>
+  <text x="1052" y="278" text-anchor="end" class="mono">≤ −1.0 dBTP</text>
+
+  <rect x="784" y="296" width="280" height="28" rx="6" fill="#1D2E29"/>
+  <text x="796" y="314" class="chip" fill="#69D19E">FLAC24 + Blind ABX</text>
+  <text x="1052" y="314" text-anchor="end" class="mono">Drive / ADB</text>
+
+  <!-- Footer invariants -->
+  <line x1="36" y1="354" x2="1084" y2="354" stroke="#252B36" stroke-width="1"/>
+  <text x="36" y="380" class="b"><tspan fill="#69D19E" font-weight="bold">Flag / unsure</tspan> → retain original source</text>
+  <text x="395" y="380" class="b"><tspan fill="#F4C44E" font-weight="bold">Colab plugin</tspan> → opt-in (0 CU default)</text>
+  <text x="748" y="380" class="b"><tspan fill="#58C4DD" font-weight="bold">Baseline</tspan> → mr add-album --auto</text>
+</svg>
