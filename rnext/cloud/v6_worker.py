@@ -266,24 +266,33 @@ def _separate(x, sr, output, roles, paths, backend, metadata):
 
     residual = x.copy()
     mix = x
-    files, hashes = {}, {}
+    files, hashes, scales = {}, {}, {}
+    pcm24_ceiling = 1.0 - 2.0 / 8388608.0
     for role in roles:
         estimates, shape = _stage(role, mix, sr, paths, backend)
         for name in tuple(estimates):
             stem = _native(estimates.pop(name), shape, sr, x.shape)
             if name == 'vocals' and role != 'htdemucs':
                 mix = x - stem  # subtract on the native grid, before PCM24 quantization
+            peak = float(np.max(np.abs(stem))) if stem.size else 0.0
+            scale = min(1.0, pcm24_ceiling / peak) if peak >= pcm24_ceiling else 1.0
+            if scale < 1.0:
+                stem = stem * scale
             target = output / f'{name}.flac'
             write_flac24(target, stem, sr)
             delivered, rate = decode(target)
             if rate != sr or delivered.shape != x.shape:
                 raise ValueError('misaligned delivered stem')
-            residual -= delivered
+            # Residual accounts for the exact delivered stem on the native grid
+            # (undoing any peak-headroom scale so the dry residual stays faithful).
+            residual -= delivered / scale if scale < 1.0 else delivered
             files[name] = target.name
             hashes[name] = sha256_file(target)
+            scales[name] = scale
             del stem, delivered
     rms = math.sqrt(np.einsum('ij,ij->', residual, residual) / residual.size)
-    metadata.update(stem_files=files, stem_sha256s=hashes, residual_rms_db=20 * math.log10(max(rms, 1e-12)))
+    metadata.update(stem_files=files, stem_sha256s=hashes, stem_scales=scales,
+                    residual_rms_db=20 * math.log10(max(rms, 1e-12)))
     _write_json(output / 'stems.json', metadata)
 
 
